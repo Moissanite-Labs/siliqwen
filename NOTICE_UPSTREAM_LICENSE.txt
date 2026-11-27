@@ -1,0 +1,4 @@
+Upstream Base Model: Qwen/Qwen2.5-1.5B
+License: Apache License 2.0 (inherited from Qwen/Qwen2.5-1.5B)
+Upstream License URL: https://huggingface.co/Qwen/Qwen2.5-1.5B/blob/main/LICENSE
+Target Hugging Face Release: https://huggingface.co/ahrazzle/SiliQwen-1.0

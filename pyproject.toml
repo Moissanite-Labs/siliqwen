@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "siliqwen"
+version = "1.0.0"
+description = "SiliQwen 1.0: SiliQuant A_16-BlockH4 + G1..G4 zero-drift gauges, L0/L27 MXFP8 cliff protection, L0..9 prefix hoisting, +0 B in-loop FT_PIWL, FP16 Fail-Fast speculative decoding, P223c canonical reduction, and experimental opt-in SiliLoop."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = []
+keywords = [
+    "quantization",
+    "a16-lattice",
+    "mxfp8",
+    "evolution-strategies",
+    "speculative-decoding",
+    "qwen2",
+    "siliquant",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.4",
+    "transformers>=4.48",
+    "safetensors>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Moissanite-Labs/siliqwen"
+Repository = "https://github.com/Moissanite-Labs/siliqwen"
+Model = "https://huggingface.co/ahrazzle/SiliQwen-1.0"
+
+[project.scripts]
+siliqwen-dequant = "siliqwen.dequant:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["siliqwen*"]
