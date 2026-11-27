@@ -80,10 +80,11 @@ def sililoop_param_budget(
     require(0 <= core_start < core_end <= n_total_layers, "BUDGET_CORE", "invalid core span")
     require(1 <= num_passes <= 3 and gate_rank > 0 and n_gates >= 1, "BUDGET_ARGS", "invalid budget arguments")
     core_len = core_end - core_start
-    # Per gate: down_proj [r, 2h] + forget [h, r] + gain [h, r] = 4 * r * h
+    # Per gate: down_proj [r, 2h] + forget [h, r] + gain [h, r] = 4*r*h, plus 2*h RMSNorm params
     gate_params = core_len * n_gates * 4 * gate_rank * hidden_size
+    norm_params = core_len * n_gates * 2 * hidden_size
     query_params = core_len * n_gates * hidden_size
-    total_params = gate_params + query_params
+    total_params = gate_params + norm_params + query_params
     bf16_bytes = total_params * 2
     kv_per_layer_per_tok = 2 * kv_heads * head_dim * 2  # BF16 K+V
     extra_kv_bytes = (num_passes - 1) * core_len * seq_len * kv_per_layer_per_tok
@@ -92,6 +93,9 @@ def sililoop_param_budget(
         "core_layers": core_len,
         "effective_depth": n_total_layers + (num_passes - 1) * core_len,
         "extra_bulk_params": 0,
+        "gate_proj_params": gate_params,
+        "norm_params": norm_params,
+        "query_params": query_params,
         "controller_params": total_params,
         "controller_bf16_bytes": bf16_bytes,
         "extra_kv_bytes_at_seq": extra_kv_bytes,
@@ -161,18 +165,33 @@ def build_sililoop_torch_modules() -> tuple[type[Any], type[Any]]:
     class SiliLoopMessageGate(nn.Module):
         """Zero-initialized BF16 rank-r tanh controller with Riccati spectral bound."""
 
-        def __init__(self, hidden_size: int, gate_rank: int = 16, eps: float = 1e-6) -> None:
+        def __init__(
+            self,
+            hidden_size: int,
+            gate_rank: int = 16,
+            eps: float = 1e-6,
+            *,
+            seed: int = 182400,
+            dtype: Any = None,
+        ) -> None:
             super().__init__()
+            ctrl_dt = torch.bfloat16 if dtype is None else dtype
             self.hidden_size = int(hidden_size)
             self.gate_rank = int(gate_rank)
             self.eps = float(eps)
-            self.norm_h = nn.RMSNorm(self.hidden_size, eps=self.eps)
-            self.norm_m = nn.RMSNorm(self.hidden_size, eps=self.eps)
-            self.down_proj = nn.Linear(2 * self.hidden_size, self.gate_rank, bias=False)
-            self.forget_gate_proj = nn.Linear(self.gate_rank, self.hidden_size, bias=False)
-            self.gain_gate_proj = nn.Linear(self.gate_rank, self.hidden_size, bias=False)
+            self.norm_h = nn.RMSNorm(self.hidden_size, eps=self.eps, dtype=ctrl_dt)
+            self.norm_m = nn.RMSNorm(self.hidden_size, eps=self.eps, dtype=ctrl_dt)
+            self.down_proj = nn.Linear(2 * self.hidden_size, self.gate_rank, bias=False, dtype=ctrl_dt)
+            self.forget_gate_proj = nn.Linear(self.gate_rank, self.hidden_size, bias=False, dtype=ctrl_dt)
+            self.gain_gate_proj = nn.Linear(self.gate_rank, self.hidden_size, bias=False, dtype=ctrl_dt)
             with torch.no_grad():
-                nn.init.normal_(self.down_proj.weight, mean=0.0, std=1.0 / math.sqrt(float(2 * self.hidden_size)))
+                gen = torch.Generator(device=self.down_proj.weight.device).manual_seed(int(seed))
+                nn.init.normal_(
+                    self.down_proj.weight,
+                    mean=0.0,
+                    std=1.0 / math.sqrt(float(2 * self.hidden_size)),
+                    generator=gen,
+                )
                 self.forget_gate_proj.weight.zero_()
                 self.gain_gate_proj.weight.zero_()
 
@@ -184,10 +203,13 @@ def build_sililoop_torch_modules() -> tuple[type[Any], type[Any]]:
                 return s_f * s_d
 
         def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
-            cat = torch.cat([self.norm_h(h), self.norm_m(m)], dim=-1)
+            ctrl_dt = self.down_proj.weight.dtype
+            h_c = h.to(ctrl_dt)
+            m_c = m.to(ctrl_dt)
+            cat = torch.cat([self.norm_h(h_c), self.norm_m(m_c)], dim=-1)
             z = self.down_proj(cat)
-            forget = torch.tanh(self.forget_gate_proj(z))
-            gain = torch.tanh(self.gain_gate_proj(z))
+            forget = torch.tanh(self.forget_gate_proj(z)).to(h.dtype)
+            gain = torch.tanh(self.gain_gate_proj(z)).to(h.dtype)
             return (1.0 - forget) * h + gain * m
 
     class SiliLoopCore(nn.Module):
@@ -199,14 +221,21 @@ def build_sililoop_torch_modules() -> tuple[type[Any], type[Any]]:
             self.config = config
             self.layers = nn.ModuleList(list(layers))
             self.message_query = nn.Parameter(
-                torch.zeros((config.core_len, len(config.gate_names), config.hidden_size), dtype=torch.float32)
+                torch.zeros((config.core_len, len(config.gate_names), config.hidden_size), dtype=torch.bfloat16)
             )
             self.gates = nn.ModuleList(
                 [
                     nn.ModuleList(
-                        [SiliLoopMessageGate(config.hidden_size, config.gate_rank) for _ in config.gate_names]
+                        [
+                            SiliLoopMessageGate(
+                                config.hidden_size,
+                                config.gate_rank,
+                                seed=182400 + li * len(config.gate_names) + gi,
+                            )
+                            for gi, _ in enumerate(config.gate_names)
+                        ]
                     )
-                    for _ in range(config.core_len)
+                    for li in range(config.core_len)
                 ]
             )
 

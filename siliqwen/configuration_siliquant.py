@@ -66,6 +66,34 @@ class SiliquantConfig(PretrainedConfig):
         self.siliquant_mxfp8_layer_map: dict[str, dict[str, Any]] = (
             copy.deepcopy(siliquant_mxfp8_layer_map) if siliquant_mxfp8_layer_map is not None else {}
         )
+        overlap = sorted(set(self.siliquant_layer_map) & set(self.siliquant_mxfp8_layer_map))
+        if overlap:
+            raise ValueError(f"Layers cannot be in both A16 and MXFP8 maps: {overlap[:4]}")
+        for lname, meta in self.siliquant_layer_map.items():
+            if not isinstance(meta, dict):
+                raise ValueError(f"siliquant_layer_map[{lname!r}] must be a dict")
+            for req_k in ("in_features", "out_features"):
+                if req_k not in meta:
+                    raise ValueError(f"siliquant_layer_map[{lname!r}] missing {req_k!r}")
+            in_f, out_f = int(meta["in_features"]), int(meta["out_features"])
+            g_sz = int(meta.get("group_size", self.siliquant_default_group_size))
+            n_ov = int(meta.get("n_overflow", 0))
+            if in_f <= 0 or out_f <= 0 or g_sz not in (32, 128) or (in_f % 16) != 0 or (in_f % g_sz) != 0 or n_ov < 0:
+                raise ValueError(f"Invalid A16 layer metadata for {lname!r}: {meta!r}")
+            if int(meta.get("k_bits", 4)) not in SUPPORTED_K_BITS:
+                raise ValueError(f"Unsupported k_bits for {lname!r}: {meta.get('k_bits')!r}")
+            if str(meta.get("rotation", "axis")) not in SUPPORTED_ROTATIONS:
+                raise ValueError(f"Unsupported rotation for {lname!r}: {meta.get('rotation')!r}")
+        for lname, meta in self.siliquant_mxfp8_layer_map.items():
+            if not isinstance(meta, dict):
+                raise ValueError(f"siliquant_mxfp8_layer_map[{lname!r}] must be a dict")
+            for req_k in ("in_features", "out_features"):
+                if req_k not in meta:
+                    raise ValueError(f"siliquant_mxfp8_layer_map[{lname!r}] missing {req_k!r}")
+            in_f, out_f = int(meta["in_features"]), int(meta["out_features"])
+            g_sz = int(meta.get("group_size", 32))
+            if in_f <= 0 or out_f <= 0 or g_sz != 32 or (in_f % 32) != 0:
+                raise ValueError(f"Invalid MXFP8 metadata for {lname!r}: {meta!r}")
         self.siliquant_cache_dequantized = bool(siliquant_cache_dequantized)
         self.siliquant_verify_syndrome_on_load = bool(siliquant_verify_syndrome_on_load)
         self.base_model_name_or_path = base_model_name_or_path

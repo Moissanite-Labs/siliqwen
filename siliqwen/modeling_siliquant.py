@@ -919,16 +919,29 @@ class SiliquantForCausalLM(PreTrainedModel, GenerationMixin):
 
         self.post_init()
 
+    def _seeded_normal_init(self, weight: torch.Tensor, std: float, seed: int) -> None:
+        if weight.device.type in ("cpu", "cuda"):
+            gen = torch.Generator(device=weight.device).manual_seed(seed)
+            weight.data.normal_(mean=0.0, std=std, generator=gen)
+        elif weight.device.type != "meta":
+            gen = torch.Generator(device="cpu").manual_seed(seed)
+            tmp = torch.empty(weight.shape, dtype=weight.dtype, device="cpu").normal_(mean=0.0, std=std, generator=gen)
+            weight.data.copy_(tmp.to(weight.device))
+        else:
+            weight.data.normal_(mean=0.0, std=std)
+
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, (SiliquantLinear, SiliquantMXFP8Linear)):
             return
+        seq = int(getattr(self, "_init_seed_seq", 0))
+        self._init_seed_seq = seq + 1
         std = float(getattr(self.config, "initializer_range", 0.02))
         if isinstance(module, nn.Linear):
-            module.weight.data.normal_(mean=0.0, std=std)
+            self._seeded_normal_init(module.weight, std, 182400 + seq)
             if module.bias is not None:
                 module.bias.data.zero_()
         elif isinstance(module, nn.Embedding):
-            module.weight.data.normal_(mean=0.0, std=std)
+            self._seeded_normal_init(module.weight, std, 182400 + seq)
             if module.padding_idx is not None:
                 module.weight.data[module.padding_idx].zero_()
 

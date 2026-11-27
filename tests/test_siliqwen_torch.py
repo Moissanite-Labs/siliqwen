@@ -22,7 +22,7 @@ import torch  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 from transformers import Qwen2Config, Qwen2ForCausalLM  # noqa: E402
 
-from siliqwen._validation import sha256_file, write_json_strict  # noqa: E402
+from siliqwen._validation import SiliQwenError, sha256_file, write_json_strict  # noqa: E402
 from siliqwen.canonical_reduce import canonical_tree_sum_f32, canonical_tree_sum_f32_torch, f32_bits  # noqa: E402
 from siliqwen.configuration_siliquant import SiliquantConfig  # noqa: E402
 from siliqwen.dequant import inspect_model, unpack_to_safetensors, verify_receipt_and_syndromes  # noqa: E402
@@ -37,10 +37,10 @@ from siliqwen.es_piwl import (  # noqa: E402
 from siliqwen.gauges import apply_reverse_functor_gauges, collect_wt2_activation_moments  # noqa: E402
 from siliqwen.hoist import forward_qwen2_suffix, prepare_qwen2_prefix_cache  # noqa: E402
 from siliqwen.modeling_siliquant import SiliquantForCausalLM, SiliquantMXFP8Linear, pack_a16_tensor  # noqa: E402
-from siliqwen.mxfp8 import quantize_pack_mxfp8_torch  # noqa: E402
+from siliqwen.mxfp8 import quantize_dequant_mxfp8_block32_py, quantize_pack_mxfp8_torch  # noqa: E402
 from siliqwen.quant import build_a16_torch_tools, make_quad_lpt_perm, quantize_a16_matrix  # noqa: E402
-from siliqwen.sililoop import SiliLoopConfig, build_sililoop_torch_modules  # noqa: E402
-from siliqwen.specdec import run_fail_fast_speculative_eager  # noqa: E402
+from siliqwen.sililoop import SiliLoopConfig, build_sililoop_torch_modules, sililoop_param_budget  # noqa: E402
+from siliqwen.specdec import CudaGraphCausalRunner, run_fail_fast_speculative_eager  # noqa: E402
 
 
 def _make_tiny_qwen_cfg() -> Qwen2Config:
@@ -162,6 +162,42 @@ class TestSiliQwenTorchCPU(unittest.TestCase):
             probe = copy.deepcopy(mx_layer).to(dtype=dt)
             self.assertEqual(float((probe.dequantize(dtype=torch.float32) - ref_mx).abs().max().item()), 0.0)
 
+        # MXFP8 zero-block & mixed-block -0.0 canonical UE8M0/FP8 byte check (py <-> torch)
+        for zval in (0.0, -0.0):
+            mx_zero_bufs, mx_zero_dq, _ = quantize_pack_mxfp8_torch(torch.full((1, 32), zval, dtype=torch.float32))
+            self.assertEqual(int(mx_zero_bufs["mxfp8_ue8m0"][0, 0].item()), 127)
+            self.assertEqual(int(mx_zero_bufs["mxfp8_e4m3fn"][0, 0].item()), 0)
+            self.assertEqual(float(mx_zero_dq.abs().max().item()), 0.0)
+        mix_vals = [1.5, -0.0] + [0.25] * 30
+        ue_py, qb_py, _ = quantize_dequant_mxfp8_block32_py(mix_vals)
+        mix_bufs, _, _ = quantize_pack_mxfp8_torch(torch.tensor([mix_vals], dtype=torch.float32))
+        self.assertEqual(int(mix_bufs["mxfp8_ue8m0"][0, 0].item()), ue_py)
+        self.assertEqual(int(mix_bufs["mxfp8_e4m3fn"][0, 1].item()), qb_py[1])
+        self.assertEqual(qb_py[1], 0)
+
+        with self.assertRaises(ValueError):
+            SiliquantConfig(
+                siliquant_layer_map={"model.layers.0.self_attn.q_proj": {"k_bits": 4}},
+            )
+        with self.assertRaises(ValueError):
+            SiliquantConfig(
+                siliquant_layer_map={"model.layers.0.self_attn.q_proj": {"in_features": 32, "out_features": 32, "k_bits": 7}},
+            )
+        with self.assertRaises(ValueError):
+            SiliquantConfig(
+                siliquant_layer_map={"model.layers.0.self_attn.q_proj": {"in_features": 32, "out_features": 32, "k_bits": 4}},
+                siliquant_mxfp8_layer_map={"model.layers.0.self_attn.q_proj": {"in_features": 32, "out_features": 32, "group_size": 32}},
+            )
+
+        # A_16 L2-ball quantizer must preserve reconstructed magnitude on high-kurtosis / outlier-shrink groups
+        w_out = torch.full((1, 128), 10.0, dtype=torch.float32)
+        w_out[0, :16] = 6.45
+        y_o, sc_o, wq_o, syn_o = quantize_a16_matrix(w_out, group_size=128, rotation="axis")
+        self.assertEqual(syn_o, 0)
+        self.assertLessEqual(int((y_o.to(torch.int32) ** 2).sum().item()), 5213)
+        self.assertGreater(float(sc_o.float().item()), 0.0)
+        self.assertLess(float((wq_o - w_out).abs().max().item()), 1.5)
+
         with tempfile.TemporaryDirectory() as td:
             m_dir = Path(td)
             cfg_dict = sq_cfg.to_dict()
@@ -210,6 +246,45 @@ class TestSiliQwenTorchCPU(unittest.TestCase):
             g_logits = gauged(input_ids=ids, attention_mask=mask, use_cache=False).logits.float()
         self.assertLess(float((ref_logits - g_logits).abs().max().item()), 1e-5)
 
+        # Even when starting from BF16 state dict, norm_bf16_round=False must preserve float64 exact parity
+        dense_bf_in = Qwen2ForCausalLM(cfg).to(torch.bfloat16).eval()
+        bf_sd_src = {k: v.clone() for k, v in dense_bf_in.state_dict().items()}
+        moments_bf = collect_wt2_activation_moments(dense_bf_in, ids, torch.device("cpu"), batch_size=2)
+        with torch.no_grad():
+            ref_bf_logits = dense_bf_in.to(torch.float64)(input_ids=ids, attention_mask=mask, use_cache=False).logits.float()
+        sd_g_exact_from_bf, _ = apply_reverse_functor_gauges(
+            bf_sd_src,
+            moments_bf,
+            norm_bf16_round=False,
+            n_layers=int(cfg.num_hidden_layers),
+            hidden_size=int(cfg.hidden_size),
+            n_q_heads=int(cfg.num_attention_heads),
+            n_kv_heads=int(cfg.num_key_value_heads),
+            head_dim=int(cfg.hidden_size) // int(cfg.num_attention_heads),
+        )
+        self.assertEqual(sd_g_exact_from_bf["model.layers.0.input_layernorm.weight"].dtype, torch.float64)
+        gauged_bf_exact = Qwen2ForCausalLM(cfg).to(torch.float64).eval()
+        gauged_bf_exact.load_state_dict(sd_g_exact_from_bf, strict=True)
+        with torch.no_grad():
+            g_logits_bf_exact = gauged_bf_exact(input_ids=ids, attention_mask=mask, use_cache=False).logits.float()
+        self.assertLess(float((ref_bf_logits - g_logits_bf_exact).abs().max().item()), 1e-5)
+
+        sd_g_bf, _ = apply_reverse_functor_gauges(
+            dense.state_dict(),
+            moments,
+            norm_bf16_round=True,
+            n_layers=int(cfg.num_hidden_layers),
+            hidden_size=int(cfg.hidden_size),
+            n_q_heads=int(cfg.num_attention_heads),
+            n_kv_heads=int(cfg.num_key_value_heads),
+            head_dim=int(cfg.hidden_size) // int(cfg.num_attention_heads),
+        )
+        gauged_bf = Qwen2ForCausalLM(cfg).to(torch.float64).eval()
+        gauged_bf.load_state_dict(sd_g_bf, strict=True)
+        with torch.no_grad():
+            g_logits_bf = gauged_bf(input_ids=ids, attention_mask=mask, use_cache=False).logits.float()
+        self.assertLess(float((ref_logits - g_logits_bf).abs().max().item()), 5e-2)
+
         # Exact prefix hoist parity on L0..1
         dense_bf = Qwen2ForCausalLM(cfg).to(torch.bfloat16).eval()
         with torch.no_grad():
@@ -236,16 +311,24 @@ class TestSiliQwenTorchCPU(unittest.TestCase):
         valves = ValveState(sq_model, [1, 2], torch.device("cpu"))
         self.assertGreater(valves.total_params(), 0)
 
-        a0 = {mod_name: torch.randn((4, 32), dtype=torch.float32) * 0.05}
-        b0 = {mod_name: torch.randn((32, 4), dtype=torch.float32) * 0.05}
+        w_before = mod.dequantize(torch.float32).clone()
+        a0 = {mod_name: torch.randn((4, 32), dtype=torch.float32) * 0.25}
+        b0 = {mod_name: torch.randn((32, 4), dtype=torch.float32) * 0.25}
         ea, eb = generate_plastic_phid_lora_es_noise([mod_name], [0], {mod_name: (32, 32)}, iter_seed=77, n_pairs=2, rank=4, device=torch.device("cpu"))
         ev = generate_valve_phid_noise(valves, iter_seed=77, n_pairs=2, device=torch.device("cpu"))
-        crec = piwl.commit([mod_name], a0, b0, {mod_name: ea[mod_name][0] * 0.01}, {mod_name: eb[mod_name][0] * 0.01})
+        crec = piwl.commit([mod_name], a0, b0, {mod_name: ea[mod_name][0] * 0.25}, {mod_name: eb[mod_name][0] * 0.25})
         vrec = valves.commit({vn: ev[vn][0] * 0.01 for vn in valves.names})
         self.assertEqual(crec["committed_syndrome_errors"], 0)
+        self.assertGreater(crec["step_int_flip_frac"], 0.0)
         self.assertGreaterEqual(vrec["valve_move_fro"], 0.0)
+        sq_model.clear_dequant_cache()
+        self.assertEqual(sq_model.verify_all_syndromes()["total_syndrome_errors"], 0)
+        w_committed = mod.dequantize(torch.float32).clone()
+        self.assertGreater(float((w_committed - w_before).abs().max().item()), 0.0)
         piwl.restore()
         valves.restore()
+        sq_model.clear_dequant_cache()
+        self.assertEqual(float((mod.dequantize(torch.float32) - w_before).abs().max().item()), 0.0)
 
         # QR nullspace & LOO-ROLL torch checks
         x_keep = torch.randn((4, 16), dtype=torch.float32)
@@ -272,12 +355,32 @@ class TestSiliQwenTorchCPU(unittest.TestCase):
         h_in = torch.randn((1, 4, 32), dtype=torch.float32)
         core_k1 = core_cls(id_layers, SiliLoopConfig(enabled=True, core_start=1, core_end=3, num_passes=1, gate_rank=8, hidden_size=32, n_total_layers=4))
         core_k2 = core_cls(id_layers, SiliLoopConfig(enabled=True, core_start=1, core_end=3, num_passes=2, gate_rank=8, hidden_size=32, n_total_layers=4))
+        expected_budget = sililoop_param_budget(
+            hidden_size=32,
+            core_start=1,
+            core_end=3,
+            gate_rank=8,
+            n_gates=4,
+            num_passes=2,
+            n_total_layers=4,
+        )
+        ctrl_params = list(core_k2.gates.parameters()) + [core_k2.message_query]
+        actual_ctrl_params = sum(p.numel() for p in ctrl_params)
+        actual_ctrl_bytes = sum(p.numel() * p.element_size() for p in ctrl_params)
+        self.assertEqual(actual_ctrl_params, expected_budget["controller_params"])
+        self.assertEqual(actual_ctrl_bytes, expected_budget["controller_bf16_bytes"])
+        self.assertTrue(all(p.dtype == torch.bfloat16 for p in ctrl_params))
+        with self.assertRaises(SiliQwenError):
+            CudaGraphCausalRunner(sq_model, max_cache_len=16, q_lens=(2,), device=torch.device("cpu"), warmup_seq_len=0)
         with torch.no_grad():
             y1, m1 = core_k1(h_in)
             y2, m2 = core_k2(h_in)
+            y_gate_bf = gate(h_in.to(torch.bfloat16), h_in.to(torch.bfloat16))
         self.assertTrue(m1["bypassed"])
         self.assertEqual(m2["frame_count"], 2)
         self.assertEqual(float((y1 - y2).abs().max().item()), 0.0)
+        self.assertEqual(y_gate_bf.dtype, torch.bfloat16)
+        self.assertEqual(float((y_gate_bf - h_in.to(torch.bfloat16)).abs().max().item()), 0.0)
 
 
 if __name__ == "__main__":

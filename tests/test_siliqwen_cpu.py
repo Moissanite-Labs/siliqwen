@@ -78,6 +78,14 @@ class TestSiliQwenCPU(unittest.TestCase):
         with self.assertRaises(siliqwen.SiliQwenError):
             siliqwen.canonical_tree_sum_f32([float("nan")])
 
+        # Cross-language golden vector bit-exact parity against canonical_hoist_sm86.cuh C++20 self-test
+        lcg = 20261127
+        c_vals: list[float] = []
+        for _ in range(128):
+            lcg = (lcg * 1664525 + 1013904223) & 0xFFFFFFFF
+            c_vals.append(((lcg >> 8) / 16777216.0) - 0.5)
+        self.assertEqual(f32_bits(siliqwen.canonical_tree_sum_f32(c_vals)), 0xBE71FA60)
+
     def test_03_a16_secded_quadlpt_and_mxfp8_cliff(self) -> None:
         cws = siliqwen.build_c16_codewords_py()
         self.assertEqual(len(cws), 2048)
@@ -210,12 +218,13 @@ class TestSiliQwenCPU(unittest.TestCase):
 
         # Experimental SiliLoop parameter budget & contraction checks
         b16 = siliqwen.sililoop_param_budget(gate_rank=16, n_gates=4, num_passes=2)
-        self.assertEqual(b16["controller_params"], 2_795_520)
-        self.assertEqual(b16["controller_bf16_bytes"], 5_591_040)
+        self.assertEqual(b16["norm_params"], 86_016)
+        self.assertEqual(b16["controller_params"], 2_881_536)
+        self.assertEqual(b16["controller_bf16_bytes"], 5_763_072)
         self.assertEqual(b16["effective_depth"], 35)
         self.assertEqual(b16["extra_bulk_params"], 0)
         b32 = siliqwen.sililoop_param_budget(gate_rank=32, n_gates=4, num_passes=3)
-        self.assertEqual(b32["controller_params"], 5_548_032)
+        self.assertEqual(b32["controller_params"], 5_634_048)
         self.assertEqual(b32["effective_depth"], 42)
 
         self.assertLessEqual(siliqwen.g3_noise_amplification(0.6), 2.0)

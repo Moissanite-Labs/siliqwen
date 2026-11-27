@@ -358,7 +358,13 @@ def _lat_meta(mod: Any) -> dict[str, Any]:
 
 
 class FTPiwlState:
-    """In-loop +0 B discrete FT_PIWL with CPU-resident int16 `y_cur` and FP32 error-feedback `EF_l`."""
+    """In-loop +0 B discrete FT_PIWL with CPU-resident int16 `y_cur` and FP32 error-feedback `EF_l`.
+
+    When `repack_buffers=True` (default), `commit()`, `load_snapshot_cpu()`, and `restore()` repack
+    `qquot`/`qham11`/`qov_*` buffers immediately so updates persist across dequant-cache clears.
+    Setting `repack_buffers=False` skips buffer repacking during search rollouts until `sync_packed_buffers()`
+    is called explicitly (clearing the cache before syncing would otherwise read the older packed buffers).
+    """
 
     def __init__(
         self,
@@ -367,6 +373,8 @@ class FTPiwlState:
         tools: dict[str, Any],
         device: Any,
         ef_init: dict[str, Any] | None = None,
+        *,
+        repack_buffers: bool = True,
     ) -> None:
         import torch
 
@@ -377,6 +385,7 @@ class FTPiwlState:
         self.tools = tools
         self.device = device
         self.is_cuda = getattr(device, "type", str(device)) == "cuda"
+        self.repack_buffers = bool(repack_buffers)
         self.meta = {n: _lat_meta(mod_map[n]) for n in self.names}
         self.y0_cpu: dict[str, Any] = {}
         self.y_cur_cpu: dict[str, Any] = {}
@@ -408,6 +417,50 @@ class FTPiwlState:
             self.y_cur_cpu[n] = y_cur
             self.ef_cpu[n] = ef_t
             del y32
+
+    def _sync_module_packed_buffers(self, name: str, y_dev_i32: Any) -> None:
+        """Repack adapted `A_16` integer lattice codewords back into `SiliquantLinear` buffers."""
+        import torch
+
+        from .modeling_siliquant import pack_a16_tensor
+
+        mod = self.mod_map[name]
+        scales_fp16 = mod.scales_fp16_bits.view(torch.float16)
+        colscale_f32 = mod.colscale_fp32_bits.view(torch.float32) if mod.colscale_fp32_bits is not None else None
+        buffers, layer_meta = pack_a16_tensor(
+            y_dev_i32,
+            scales_fp16,
+            group_size=mod.group_size,
+            rotation=mod.rotation,
+            colscale_f32=colscale_f32,
+            perm_in=mod.perm_in,
+            k_bits=mod.k_bits,
+        )
+        dev = mod.qquot.device
+        mod.register_buffer("qquot", buffers["qquot"].to(device=dev))
+        mod.register_buffer("qham11", buffers["qham11"].to(device=dev))
+        n_ov = int(layer_meta["n_overflow"])
+        mod.n_overflow = n_ov
+        if n_ov > 0:
+            mod.register_buffer("qov_rowptr", buffers["qov_rowptr"].to(device=dev))
+            mod.register_buffer("qov_col", buffers["qov_col"].to(device=dev))
+            mod.register_buffer("qov_val", buffers["qov_val"].to(device=dev))
+        else:
+            mod.register_buffer("qov_rowptr", None)
+            mod.register_buffer("qov_col", None)
+            mod.register_buffer("qov_val", None)
+        mod._syndrome_verified = True
+
+    def sync_packed_buffers(self, names: Sequence[str] | None = None) -> None:
+        """Synchronize packed module buffers with current `y_cur_cpu` across `names`."""
+        import torch
+
+        target_names = self.names if names is None else list(names)
+        with torch.no_grad():
+            for n in target_names:
+                y_dev = self.y_cur_cpu[n].to(device=self.device, dtype=torch.int32)
+                self._sync_module_packed_buffers(n, y_dev)
+                del y_dev
 
     def commit(
         self,
@@ -451,6 +504,8 @@ class FTPiwlState:
                     flips += int((y_new32 != y_dev).sum().item())
                     self.y_cur_cpu[n].copy_(y_new32.to(device="cpu", dtype=torch.int16))
                     mod = self.mod_map[n]
+                    if self.repack_buffers:
+                        self._sync_module_packed_buffers(n, y_new32)
                     mod._cached_weight = w_new.to(torch.bfloat16)
                     mod._cached_key = (self.device, torch.bfloat16)
                 else:
@@ -487,6 +542,8 @@ class FTPiwlState:
                 self.ef_cpu[n].copy_(snap["ef"][n])
                 y_dev = self.y_cur_cpu[n].to(device=self.device, dtype=torch.int32)
                 mod = self.mod_map[n]
+                if self.repack_buffers:
+                    self._sync_module_packed_buffers(n, y_dev)
                 mod._cached_weight = y_to_w(y_dev, self.meta[n], h4).to(torch.bfloat16)
                 mod._cached_key = (self.device, torch.bfloat16)
                 del y_dev
@@ -509,6 +566,8 @@ class FTPiwlState:
                 self.y_cur_cpu[n].copy_(self.y0_cpu[n])
                 self.ef_cpu[n].zero_()
                 mod = self.mod_map[n]
+                if self.repack_buffers:
+                    self._sync_module_packed_buffers(n, y0_dev)
                 mod._cached_weight = y_to_w(y0_dev, self.meta[n], h4).to(torch.bfloat16)
                 mod._cached_key = (self.device, torch.bfloat16)
                 del y0_dev

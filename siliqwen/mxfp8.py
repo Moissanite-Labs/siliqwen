@@ -21,7 +21,7 @@ def float_to_fp8_e4m3fn_byte_py(val: float) -> int:
     """Quantize a finite scalar to the nearest FP8 E4M3FN byte (bias=7, max=448)."""
     require(math.isfinite(val), "MXFP8_NONFINITE", f"non-finite input: {val!r}")
     if val == 0.0:
-        return 0x80 if math.copysign(1.0, val) < 0.0 else 0x00
+        return 0x00
     sign = 0x80 if val < 0.0 else 0x00
     ax = min(abs(val), 448.0)
     if ax < 2.0 ** -6:
@@ -112,11 +112,19 @@ def quantize_pack_mxfp8_torch(w_t: Any) -> tuple[dict[str, Any], Any, dict[str, 
     w32 = w_t.to(torch.float32)
     m_r, k_c = int(w32.shape[0]), int(w32.shape[1])
     wg = w32.reshape(m_r, k_c // CLIFF_MXFP8_GROUP, CLIFF_MXFP8_GROUP)
-    amax = wg.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30)
-    e_exp = torch.ceil(torch.log2(amax / 448.0)).clamp(min=-127.0, max=127.0)
+    amax_raw = wg.abs().amax(dim=-1, keepdim=True)
+    e_exp = torch.where(
+        amax_raw <= 0.0,
+        torch.zeros_like(amax_raw),
+        torch.ceil(torch.log2(amax_raw.clamp_min(1e-30) / 448.0)).clamp(min=-127.0, max=127.0),
+    )
     ue8m0_u8 = (e_exp.squeeze(-1).to(torch.int32) + 127).to(torch.uint8).contiguous()
     scales = torch.pow(2.0, e_exp)
-    q_fp8 = (wg / scales).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(m_r, k_c).contiguous()
+    q_fp8 = torch.where(
+        wg == 0.0,
+        torch.zeros_like(wg),
+        (wg / scales).clamp(-448.0, 448.0),
+    ).to(torch.float8_e4m3fn).reshape(m_r, k_c).contiguous()
     q_u8 = q_fp8.view(torch.uint8).contiguous()
     dq = (
         q_u8.view(torch.float8_e4m3fn)

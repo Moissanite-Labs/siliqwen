@@ -16,7 +16,7 @@
 
 #if defined(__CUDACC__)
 #include <cuda_runtime.h>
-#endif  // SILIQWEN_CANONICAL_HOIST_SM86_CUH
+#endif  // defined(__CUDACC__)
 
 namespace siliqwen {
 
@@ -84,26 +84,25 @@ inline void canonical_tree_rmsnorm_f32(
 }
 
 #if defined(__CUDACC__)
-// Fixed-shape 7-stage CUDA shared-memory binary reduction over exactly 128 lanes (0-ULP vs host).
+// Fixed-shape 7-stage CUDA shared-memory adjacent-pair binary reduction over 128 lanes (0-ULP vs host).
+// Matches canonical_tree_sum_f32 (pairs [2*i] + [2*i + 1] at every stage).
 // Requires blockDim.x == 128 and smem_128[128] shared memory.
 __device__ __forceinline__ float tree_reduce_128_sm86(float val, float* smem_128) {
     const int tid = threadIdx.x;
     smem_128[tid] = val;
     __syncthreads();
-    if (tid < 64) smem_128[tid] += smem_128[tid + 64];
-    __syncthreads();
-    if (tid < 32) smem_128[tid] += smem_128[tid + 32];
-    __syncthreads();
-    if (tid < 16) smem_128[tid] += smem_128[tid + 16];
-    __syncthreads();
-    if (tid < 8)  smem_128[tid] += smem_128[tid + 8];
-    __syncthreads();
-    if (tid < 4)  smem_128[tid] += smem_128[tid + 4];
-    __syncthreads();
-    if (tid < 2)  smem_128[tid] += smem_128[tid + 2];
-    __syncthreads();
-    if (tid == 0) smem_128[0] += smem_128[1];
-    __syncthreads();
+    #pragma unroll
+    for (int half = 64; half >= 1; half >>= 1) {
+        float pair_sum = 0.0f;
+        if (tid < half) {
+            pair_sum = smem_128[2 * tid] + smem_128[2 * tid + 1];
+        }
+        __syncthreads();
+        if (tid < half) {
+            smem_128[tid] = pair_sum;
+        }
+        __syncthreads();
+    }
     return smem_128[0];
 }
 
@@ -120,6 +119,15 @@ __device__ __forceinline__ float4 h4_rot_f4(float4 xv) {
         0.5f * (d01 - d23)
     );
 }
+#ifdef SILIQWEN_P223C_CUDA_SELFTEST
+__global__ void siliqwen_p223c_sm86_selftest_kernel(const float* __restrict__ in_vals, float* __restrict__ out_val) {
+    __shared__ float smem_128[128];
+    const float v = (threadIdx.x < 128) ? in_vals[threadIdx.x] : 0.0f;
+    const float4 r4 = h4_rot_f4(make_float4(v, v, v, v));
+    const float red = tree_reduce_128_sm86(r4.x, smem_128);
+    if (threadIdx.x == 0) out_val[0] = red;
+}
+#endif  // SILIQWEN_P223C_CUDA_SELFTEST
 #endif  // defined(__CUDACC__)
 
 }  // namespace siliqwen
@@ -150,7 +158,7 @@ int main() {
     siliqwen::canonical_tree_rmsnorm_f32(x1536.data(), g1536.data(), out1536.data(), 1536);
     std::printf("canonical_hoist_sm86 C++20 self-test: sum_bits=0x%08x eq=%d rms0=%.6f\n",
                 bits0, (bits0 == bits1) ? 1 : 0, static_cast<double>(out1536[0]));
-    return (bits0 == bits1 && std::isfinite(out1536[0])) ? 0 : 1;
+    return (bits0 == 0xbe71fa60u && bits0 == bits1 && std::isfinite(out1536[0])) ? 0 : 1;
 }
 #endif  // SILIQWEN_CANONICAL_HOST_SELFTEST
 

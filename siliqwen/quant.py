@@ -45,7 +45,12 @@ def build_c16_codewords_py() -> list[tuple[int, ...]]:
 
 
 def a16_nearest_py(x16: Sequence[float], codewords: Sequence[tuple[int, ...]] | None = None) -> list[int]:
-    """Exact pure-Python A_16 = 2Z^16 + C_[16,11,4] nearest-lattice-point decoder."""
+    """Exact pure-Python A_16 = 2Z^16 + C_[16,11,4] nearest-lattice-point decoder.
+
+    Note: on exact equidistant lattice ties, exhaustive enumeration returns the first
+    minimal codeword in `codewords`, whereas `a16_closest_torch` breaks ties via hard-decision
+    + minimal pair-flip index; both outputs are valid zero-syndrome A_16 lattice points.
+    """
     require(len(x16) == 16, "A16_LEN", f"expected 16 floats, got {len(x16)}")
     cws = codewords if codewords is not None else build_c16_codewords_py()
     even_round = [2 * int(round(0.5 * v)) for v in x16]
@@ -319,6 +324,10 @@ def _quantize_a16_ball_chunk(
         yf2, se2 = a16_closest_torch((xo * s_lo.unsqueeze(1)).reshape(-1, 16))
         y_fin[out_m] = yf2.reshape(-1, group_size)
         syn_errs += se2
+        nz = s_lo > 0.0
+        hi_adj = hi.clone()
+        hi_adj[out_m] = torch.where(nz, hi[out_m] / s_lo.clamp_min(1e-30), hi[out_m])
+        hi = hi_adj
 
     m_rows, k_cols = int(w_chunk.shape[0]), int(w_chunk.shape[1])
     scales_fp16 = hi.to(torch.float16).reshape(m_rows, k_cols // group_size)

@@ -285,7 +285,7 @@ int main() {
     for (int r = 0; r < M; ++r) {
         if ((int64_t)h_y[r] != h_ref[r]) ++mismatches;
     }
-    printf("sm86_a16_blockh4 self-test: M=%d K=%d syndrome_errors=%u int64_mismatches=%d\n",
+    printf("sm86_a16_blockh4 self-test: M=%d K=%d syn_err_lanes=%u int64_mismatches=%d\n",
            M, K, h_err, mismatches);
 
     cudaFree(d_packed);

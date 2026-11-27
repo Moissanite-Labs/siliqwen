@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from typing import Any, Callable, Sequence
 
@@ -127,7 +128,7 @@ def simulate_fail_fast_speculative_py(
 
 
 class CudaGraphCausalRunner:
-    """Zero-allocation StaticCache + explicit 4D causal mask CUDAGraph runner (FP16 recommended)."""
+    """Zero-allocation replay StaticCache + explicit 4D causal mask CUDAGraph runner (FP16 recommended)."""
 
     def __init__(
         self,
@@ -136,62 +137,95 @@ class CudaGraphCausalRunner:
         q_lens: tuple[int, ...],
         device: Any,
         mask_dtype: Any = None,
+        warmup_seq_len: int = 4,
     ) -> None:
         import torch
         from transformers import StaticCache
 
         if mask_dtype is None:
             mask_dtype = torch.float16
+        require(int(warmup_seq_len) >= 1, "SPEC_WARMUP_LEN", f"warmup_seq_len must be >= 1, got {warmup_seq_len}")
+        require(len(q_lens) >= 1 and all(int(q) >= 1 for q in q_lens), "SPEC_QLENS", f"invalid q_lens={q_lens}")
+        max_ql = max(int(q) for q in q_lens)
+        require(
+            int(warmup_seq_len) + max_ql <= int(max_cache_len),
+            "SPEC_CACHE_CAP",
+            f"warmup_seq_len({warmup_seq_len}) + max(q_lens)({max_ql}) > max_cache_len({max_cache_len})",
+        )
+
         self.model = model
         self.max_cache_len = int(max_cache_len)
+        self.warmup_seq_len = int(warmup_seq_len)
         self.device = device
         self.cache = StaticCache(config=model.config, max_cache_len=self.max_cache_len)
+        require(
+            hasattr(self.cache, "layers"),
+            "SPEC_CACHE_API",
+            "StaticCache must expose .layers (requires transformers>=5.0,<6.0)",
+        )
         self.arange_k = torch.arange(self.max_cache_len, device=device, dtype=torch.long).view(
             1, 1, 1, self.max_cache_len
         )
-        self.neg_inf = torch.tensor(torch.finfo(mask_dtype).min, dtype=mask_dtype, device=device)
+        self.neg_inf_val = float(torch.finfo(mask_dtype).min)
+        self.neg_inf = torch.tensor(self.neg_inf_val, dtype=mask_dtype, device=device)
         self.zero_m = torch.tensor(0.0, dtype=mask_dtype, device=device)
         self.graphs: dict[int, dict[str, Any]] = {}
+        try:
+            self._cache_kwarg = "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
+        except (TypeError, ValueError):
+            self._cache_kwarg = "cache"
 
-        dummy = torch.tensor([[1, 2, 3, 4]], dtype=torch.long, device=device)
-        pos0 = torch.arange(4, device=device, dtype=torch.long)
+        dummy = torch.ones((1, self.warmup_seq_len), dtype=torch.long, device=device)
+        pos0 = torch.arange(self.warmup_seq_len, device=device, dtype=torch.long)
         with torch.no_grad():
-            _ = self.model(dummy, cache=self.cache, cache_position=pos0, use_cache=True)
+            _ = self.model(dummy, **{self._cache_kwarg: self.cache}, cache_position=pos0, use_cache=True)
         torch.cuda.synchronize(device)
 
         cap_stream = torch.cuda.Stream(device=device)
-        for ql in q_lens:
+        for ql_raw in q_lens:
+            ql = int(ql_raw)
             s_in = torch.zeros((1, ql), dtype=torch.long, device=device)
-            s_pos = torch.arange(4, 4 + ql, dtype=torch.long, device=device)
+            s_offsets = torch.arange(ql, dtype=torch.long, device=device)
+            s_pos = torch.arange(self.warmup_seq_len, self.warmup_seq_len + ql, dtype=torch.long, device=device)
             s_pos2d = s_pos.unsqueeze(0)
-            s_mask = torch.where(self.arange_k <= s_pos.view(1, 1, ql, 1), self.zero_m, self.neg_inf).contiguous()
+            s_le = torch.empty((1, 1, ql, self.max_cache_len), dtype=torch.bool, device=device)
+            torch.le(self.arange_k, s_pos.view(1, 1, ql, 1), out=s_le)
+            s_mask = torch.where(s_le, self.zero_m, self.neg_inf).contiguous()
             with torch.no_grad():
                 with torch.cuda.stream(cap_stream):
                     for _ in range(2):
-                        self.set_seq_len(4)
+                        self.set_seq_len(self.warmup_seq_len)
                         _ = self.model(
                             s_in,
-                            cache=self.cache,
                             cache_position=s_pos,
                             position_ids=s_pos2d,
                             attention_mask=s_mask,
                             use_cache=True,
+                            **{self._cache_kwarg: self.cache},
                         )
                 cap_stream.synchronize()
-                self.set_seq_len(4)
+                self.set_seq_len(self.warmup_seq_len)
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, stream=cap_stream):
                     out = self.model(
                         s_in,
-                        cache=self.cache,
                         cache_position=s_pos,
                         position_ids=s_pos2d,
                         attention_mask=s_mask,
                         use_cache=True,
+                        **{self._cache_kwarg: self.cache},
                     )
                     logits = out.logits
                 cap_stream.synchronize()
-            self.graphs[ql] = {"graph": g, "s_in": s_in, "s_pos": s_pos, "s_mask": s_mask, "logits": logits}
+            self.graphs[ql] = {
+                "graph": g,
+                "s_in": s_in,
+                "s_offsets": s_offsets,
+                "s_pos": s_pos,
+                "s_le": s_le,
+                "s_mask": s_mask,
+                "logits": logits,
+            }
         self.cache.reset()
         torch.cuda.synchronize(device)
 
@@ -208,22 +242,35 @@ class CudaGraphCausalRunner:
 
         self.cache.reset()
         seq_len = int(prompt_ids.shape[1])
+        require(1 <= seq_len < self.max_cache_len, "SPEC_PREFILL_LEN", f"seq_len={seq_len} >= {self.max_cache_len}")
         pos = torch.arange(seq_len, device=self.device, dtype=torch.long)
         with torch.no_grad():
-            out = self.model(prompt_ids, cache=self.cache, cache_position=pos, position_ids=pos.unsqueeze(0), use_cache=True)
+            out = self.model(
+                prompt_ids,
+                cache_position=pos,
+                position_ids=pos.unsqueeze(0),
+                use_cache=True,
+                **{self._cache_kwarg: self.cache},
+            )
         return out.logits
 
     def step_graph(self, token_ids_2d: Any, start_pos: int) -> Any:
         import torch
 
         ql = int(token_ids_2d.shape[1])
+        require(ql in self.graphs, "SPEC_QLEN", f"uncaptured q_len={ql}; expected one of {tuple(self.graphs)}")
+        pos_i = int(start_pos)
+        require(0 <= pos_i and pos_i + ql <= self.max_cache_len, "SPEC_POS_RANGE", f"pos={pos_i}, ql={ql}, max={self.max_cache_len}")
+        self.set_seq_len(pos_i)
         entry = self.graphs[ql]
         entry["s_in"].copy_(token_ids_2d)
         if ql == 1:
-            entry["s_pos"].fill_(start_pos)
+            entry["s_pos"].fill_(pos_i)
         else:
-            entry["s_pos"].copy_(torch.arange(start_pos, start_pos + ql, device=self.device, dtype=torch.long))
-        entry["s_mask"].copy_(torch.where(self.arange_k <= entry["s_pos"].view(1, 1, ql, 1), self.zero_m, self.neg_inf))
+            torch.add(entry["s_offsets"], pos_i, out=entry["s_pos"])
+        torch.le(self.arange_k, entry["s_pos"].view(1, 1, ql, 1), out=entry["s_le"])
+        entry["s_mask"].fill_(self.neg_inf_val)
+        entry["s_mask"].masked_fill_(entry["s_le"], 0.0)
         entry["graph"].replay()
         return entry["logits"]
 

@@ -229,7 +229,13 @@ def apply_gauges_layer(
     n_kv_heads: int = N_KV_HEADS_15B,
     head_dim: int = HEAD_DIM_15B,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Apply exact (G1..G4) zero-drift gauges to one transformer decoder layer."""
+    """Apply exact (G1..G4) zero-drift gauges to one transformer decoder layer.
+
+    Exact algebraic parity (`0`-drift in float64) holds when `norm_bf16_round=False`
+    and `bias_bf16_round=False`. With `norm_bf16_round=True`, G1/G2 compensate BF16
+    RMSNorm rounding via exact `d_in_ex`/`d_mlp_ex`, while `bias_bf16_round=True`
+    casts G3/G4 scaled `q/k/v` biases back to BF16 storage (bounded BF16 rounding).
+    """
     import torch
 
     require(n_q_heads % n_kv_heads == 0, "GQA_DIV", f"n_q_heads={n_q_heads} % n_kv_heads={n_kv_heads} != 0")
@@ -371,7 +377,15 @@ def apply_reverse_functor_gauges(
     n_kv_heads: int = N_KV_HEADS_15B,
     head_dim: int = HEAD_DIM_15B,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Apply exact (G1..G4) gauges across all layers in `state_dict_cpu` and transform moments."""
+    """Apply (G1..G4) gauges across all layers in `state_dict_cpu` and transform moments.
+
+    Pass `norm_bf16_round=False` to preserve `float64` precision across all returned
+    weight, norm, and bias tensors in the state dict for exact algebraic equivalence
+    (regardless of whether `state_dict_cpu` starts in `bfloat16` or `float64`; transformed
+    activation moment summaries are returned in `float32`); with `norm_bf16_round=True`
+    (default storage path), tensors cast back to their original dtypes while G1/G2 compensate
+    RMSNorm BF16 rounding and G3/G4 `q/k/v` biases undergo bounded BF16 storage rounding.
+    """
     import torch
 
     calc_dt = torch.float32 if norm_bf16_round else torch.float64
@@ -394,7 +408,9 @@ def apply_reverse_functor_gauges(
             head_dim=head_dim,
         )
         for sub_k, sub_v in out_l.items():
-            sd[f"{pref}.{sub_k}"] = sub_v.to(sd[f"{pref}.{sub_k}"].dtype)
+            full_k = f"{pref}.{sub_k}"
+            target_dt = sd[full_k].dtype if norm_bf16_round else calc_dt
+            sd[full_k] = sub_v.to(target_dt)
         trans_ax[pref] = ax_l
     return sd, trans_ax
 

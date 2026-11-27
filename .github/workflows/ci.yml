@@ -55,9 +55,30 @@ jobs:
         run: |
           mkdir -p /tmp/siliqwen-ci-build
           gcc -O3 -Wall -Wextra -Werror kernels/avx512_a16_blockh4.c -lm -o /tmp/siliqwen-ci-build/avx512_a16_blockh4
+          gcc -O3 -mavx512f -mavx512bw -mavx512vbmi -mavx512vnni -mavx512vpopcntdq -Wall -Wextra -Werror -c kernels/avx512_a16_blockh4.c -o /tmp/siliqwen-ci-build/avx512_intrinsics.o
           g++ -O3 -std=c++20 -Wall -Wextra -Werror -DSILIQWEN_CANONICAL_HOST_SELFTEST -x c++ kernels/canonical_hoist_sm86.cuh -lm -o /tmp/siliqwen-ci-build/canonical_reduce_cpp20_test
           /tmp/siliqwen-ci-build/avx512_a16_blockh4
-          /tmp/siliqwen-ci-build/canonical_reduce_cpp20_test
+          CPP_OUT="$(/tmp/siliqwen-ci-build/canonical_reduce_cpp20_test)"
+          echo "$CPP_OUT"
+          python3 -I -B - "$CPP_OUT" <<'PY'
+          import pathlib, re, sys
+          sys.path.insert(0, str(pathlib.Path(".").resolve()))
+          import siliqwen
+          from siliqwen.canonical_reduce import f32_bits
+          m = re.search(r"sum_bits=0x([0-9a-f]{8})", sys.argv[1])
+          if not m:
+              raise SystemExit("Missing sum_bits in C++20 output")
+          cpp_bits = int(m.group(1), 16)
+          rng = 20261127
+          vals = []
+          for _ in range(128):
+              rng = (rng * 1664525 + 1013904223) & 0xFFFFFFFF
+              vals.append(((rng >> 8) / 16777216.0) - 0.5)
+          py_bits = f32_bits(siliqwen.canonical_tree_sum_f32(vals))
+          if py_bits != cpp_bits or py_bits != 0xbe71fa60:
+              raise SystemExit(f"0-ULP mismatch: py=0x{py_bits:08x} cpp=0x{cpp_bits:08x}")
+          print(f"P223C_PY_CPP_0ULP_PASS=0x{py_bits:08x}")
+          PY
           rm -rf /tmp/siliqwen-ci-build
 
       - name: Run 3x -I isolated parity pure-CPU test suite

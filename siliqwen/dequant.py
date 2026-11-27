@@ -129,7 +129,7 @@ def inspect_model(model_dir: Path) -> dict[str, Any]:
         "total_syndrome_errors": total_syndrome_errors,
         "packed_quant_bytes": total_packed_bytes,
         "equivalent_bf16_quant_bytes": total_bf16_bytes,
-        "effective_packed_bpw": round(eff_bpw, 4),
+        "effective_packed_bpw": round(eff_bpw, 4),  # quantized-linear-only bpw (A_16 + MXFP8)
         "a16_effective_packed_bpw": round(a16_eff_bpw, 4),
         "mxfp8_layers": len(mxfp8_map),
         "mxfp8_packed_bytes": mxfp8_packed_bytes,
@@ -155,7 +155,7 @@ def verify_receipt_and_syndromes(model_dir: Path) -> dict[str, Any]:
     for fp in model_dir.rglob("*"):
         if fp.is_symlink():
             raise ValueError(f"Symlink detected in export directory: {fp.relative_to(model_dir).as_posix()}")
-        if fp.is_file() and fp.name != "siliquant_verification_receipt.json":
+        if fp.is_file() and fp.relative_to(model_dir).as_posix() != "siliquant_verification_receipt.json":
             actual_files.add(fp.relative_to(model_dir).as_posix())
 
     manifest_files: set[str] = set()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import random
 import time
 from typing import Any, Callable, Sequence
@@ -11,6 +12,13 @@ from ._validation import FROZEN_PREFIX_LAYERS_15B, require
 
 def _unpack_layer_out(out: Any) -> Any:
     return out[0] if isinstance(out, tuple) else out
+
+
+def _layer_uses_cache_kwarg(layer: Any) -> bool:
+    try:
+        return "cache" in inspect.signature(layer.forward).parameters
+    except (TypeError, ValueError):
+        return True
 
 
 def verify_prefix_hoist_equivalence_py(
@@ -87,32 +95,40 @@ def prepare_qwen2_prefix_cache(
         inputs_embeds = qwen_model.embed_tokens(input_ids)
         t_len = int(inputs_embeds.shape[1])
         position_ids = torch.arange(t_len, device=inputs_embeds.device).unsqueeze(0)
-        causal_mask = create_causal_mask(
-            config=qwen_model.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=None,
-            position_ids=position_ids,
-        )
+        mask_params = inspect.signature(create_causal_mask).parameters
+        mask_kwargs: dict[str, Any] = {
+            "config": qwen_model.config,
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+        }
+        if "cache" in mask_params:
+            mask_kwargs["cache"] = None
+        elif "past_key_values" in mask_params:
+            mask_kwargs["past_key_values"] = None
+        causal_mask = create_causal_mask(**mask_kwargs)
         pos_emb = qwen_model.rotary_emb(inputs_embeds, position_ids)
         h = inputs_embeds
         layer_types = getattr(qwen_model.config, "layer_types", ["full_attention"] * n_layers)
         mask_map = {"full_attention": causal_mask}
         for i in range(n_prefix_layers):
-            h = _unpack_layer_out(
-                qwen_model.layers[i](
-                    h,
-                    attention_mask=mask_map.get(layer_types[i], causal_mask),
-                    position_embeddings=pos_emb,
-                    position_ids=position_ids,
-                    cache=None,
-                    use_cache=False,
-                )
-            )
+            layer_kw: dict[str, Any] = {
+                "attention_mask": mask_map.get(layer_types[i], causal_mask),
+                "position_embeddings": pos_emb,
+                "position_ids": position_ids,
+                "use_cache": False,
+            }
+            if _layer_uses_cache_kwarg(qwen_model.layers[i]):
+                layer_kw["cache"] = None
+            else:
+                layer_kw["past_key_value"] = None
+            h = _unpack_layer_out(qwen_model.layers[i](h, **layer_kw))
     bsz = int(input_ids.shape[0])
     causal_mask_2b = None
     if causal_mask is not None:
         causal_mask_2b = torch.cat([causal_mask, causal_mask], dim=0) if int(causal_mask.shape[0]) == bsz else causal_mask
+    # Qwen2 rotary embeddings with bsz==1 share shape (1, t_len, head_dim) and broadcast over 2*bsz;
+    # for bsz > 1, duplicate explicitly along batch to align with concatenated hidden states.
     if isinstance(pos_emb, tuple) and int(pos_emb[0].shape[0]) == bsz and bsz > 1:
         pos_emb_2b = (torch.cat([pos_emb[0], pos_emb[0]], dim=0), torch.cat([pos_emb[1], pos_emb[1]], dim=0))
     else:
@@ -131,7 +147,12 @@ def prepare_qwen2_prefix_cache(
 
 
 def forward_qwen2_suffix(model: Any, pcache: dict[str, Any], *, pair_batched: bool = False) -> Any:
-    """Run hoisted suffix `L(n_prefix_layers)..L(N-1) + norm` on cached `h_prefix`."""
+    """Run hoisted suffix `L(n_prefix_layers)..L(N-1) + norm` on cached `h_prefix`.
+
+    When `pair_batched=True`, duplicates `h_prefix` along batch `(2*bsz, ...)` matching the
+    antithetic QMC pair-batch input layout (expecting caller's pair-batched projection/activation
+    or shared evaluation over both halves).
+    """
     import torch
 
     qwen_model = model.model
@@ -150,16 +171,17 @@ def forward_qwen2_suffix(model: Any, pcache: dict[str, Any], *, pair_batched: bo
         layer_types = pcache.get("layer_types") or ["full_attention"] * n_layers
         mask_map = {"full_attention": mask}
         for i in range(n_pref, n_layers):
-            h = _unpack_layer_out(
-                qwen_model.layers[i](
-                    h,
-                    attention_mask=mask_map.get(layer_types[i], mask),
-                    position_embeddings=pos_emb,
-                    position_ids=pos_ids,
-                    cache=None,
-                    use_cache=False,
-                )
-            )
+            layer_kw: dict[str, Any] = {
+                "attention_mask": mask_map.get(layer_types[i], mask),
+                "position_embeddings": pos_emb,
+                "position_ids": pos_ids,
+                "use_cache": False,
+            }
+            if _layer_uses_cache_kwarg(qwen_model.layers[i]):
+                layer_kw["cache"] = None
+            else:
+                layer_kw["past_key_value"] = None
+            h = _unpack_layer_out(qwen_model.layers[i](h, **layer_kw))
         return qwen_model.norm(h)
 
 
