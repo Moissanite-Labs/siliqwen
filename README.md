@@ -1,73 +1,60 @@
 # SiliQwen (`Moissanite-Labs/siliqwen`)
 
-**SiliQwen 1.0** packages the `SiliQuant A_16-BlockH4` (`QuadLPT-SharedNorm` + `0`-syndrome Extended Hamming `[16, 11, 4]` SECDED) inference and zero-backprop adaptation stack for [`Qwen/Qwen2.5-1.5B`](https://huggingface.co/Qwen/Qwen2.5-1.5B).
+**SiliQwen 2.0** upgrades [`SiliQwen 1.0`](https://huggingface.co/ahrazzle/SiliQwen-1.0) to [`Qwen/Qwen2.5-1.5B-Instruct`](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct) (`28` layers, `151,936` vocab, tied embeddings) with **Sloane `Had.16.3` + Zero-Permutation Activation-Gram Error Feedback (`U-1`)**, boundary **`L0`/`L27` `MXFP8`** outlier protection (`8.25 bpw`), and a **`49`-kernel zero-spill bare-metal C++20/CUDA `sm_86` engine** (`<= 48` registers, `0 B` stack, `0 B` spill, `0` SASS `LDL`/`STL` across bench, `.o`, and `.so`).
 
 - **GitHub Repository:** [https://github.com/Moissanite-Labs/siliqwen](https://github.com/Moissanite-Labs/siliqwen)
-- **Hugging Face Model:** [https://huggingface.co/ahrazzle/SiliQwen-1.0](https://huggingface.co/ahrazzle/SiliQwen-1.0)
-- **Release Gate Provenance:** Stage-1 local staging logged `stage1_upload_authorized = false` pending mandatory `SOP-11` external non-Claude verification prior to public upload.
-- **License:** Apache License 2.0 (inherited from `Qwen/Qwen2.5-1.5B`; see [LICENSE](LICENSE) and [NOTICE_UPSTREAM_LICENSE.txt](NOTICE_UPSTREAM_LICENSE.txt))
+- **Hugging Face Flagship (V2):** [https://huggingface.co/ahrazzle/SiliQwen-2.0](https://huggingface.co/ahrazzle/SiliQwen-2.0) (`siliqwen_2.0_u1_mxfp8.slqw`, `912,714,688 B`, `4.7304 bpw` file / `4.7274 bpw` linear)
+- **Prior Release (V1):** [https://huggingface.co/ahrazzle/SiliQwen-1.0](https://huggingface.co/ahrazzle/SiliQwen-1.0) (`siliquant-hf-v1`, `1,359,683,413 B`)
+- **License:** Apache License 2.0 (inherited from `Qwen/Qwen2.5-1.5B-Instruct` and `Qwen/Qwen2.5-1.5B`; see [LICENSE](LICENSE) and [NOTICE_UPSTREAM_LICENSE.txt](NOTICE_UPSTREAM_LICENSE.txt))
 
 ---
 
-## Core Components
+## SiliQwen 2.0 Core Advances
 
-- **SiliQuant `A_16-BlockH4` + `QuadLPT-SharedNorm` (`siliqwen/quant.py`, `siliqwen/modeling_siliquant.py`):**
-  - Exact Extended Hamming `[16, 11, 4]` lattice decomposition `y = 2k + c` (`qham11` 11 info bits/block + `k_bits in {2, 3, 4}` + sparse CSR overflow `qov_*`), `0` SECDED syndrome errors, and dtype-immune integer bit-pattern scales (`scales_fp16_bits`, `colscale_fp32_bits`).
-  - Deduplicates tied `lm_head.weight` when `tie_word_embeddings = true` (saving `466,747,392 B` / `445.13 MiB` on `Qwen2.5-1.5B`).
-- **Gauge Group `G1..G4` (`siliqwen/gauges.py`):**
-  - `RMSNorm <-> qkv/mlp` (`G1`, `G2`), half-split RoPE `q <-> k` pair scaling (`G3`), and `O(128)` Walsh-Hadamard + diagonal head scaling `v <-> o` (`G4`) keeping `o_proj` axis-aligned under `Block-H4`.
-  - Algebraically exact in `FP32`/`FP64` when `norm_bf16_round=False` and `bias_bf16_round=False` (`< 1e-5` max logit diff); under `BF16` export rounding (`norm_bf16_round=True`, `bias_bf16_round=True`), `G1/G2` apply inverse-scale ratio compensation while `G3/G4` biases (`bq`/`bk`/`bv`) undergo bounded `BF16` rounding.
-- **`L0/L27` `MXFP8` Edge-Cliff Protection (`siliqwen/mxfp8.py`, `SiliquantMXFP8Linear`):**
-  - Keeps `L1..L26` (`182` linears) in `A_16 Block-H4` while storing residual-cliff layers `L0` and `L27` (`14` linears, `93,585,408` weights) in dtype-immune block-32 `MXFP8` (`E4M3FN` + `UE8M0`, `8.25 bpw`, `+0.1835 bpw` over `1.544B` params).
-- **Exact `L0..L9` Frozen-Prefix Hoisting (`siliqwen/hoist.py`):**
-  - Evaluates `embed + L0..L9` (`10/28 = 35.7%` layers) once per batch for zero-backprop ES rollouts (`0.0` hidden-state and logit drift, `1.5640x` single-step suffix speedup in `Track S182f`, `1.5688x` in `Track S182g`).
-- **In-Loop `+0 B` `FT_PIWL` + `87K` Continuous Valves + `Plastic_PhiD_QMC` (`siliqwen/es_piwl.py`):**
-  - Discrete Voronoi-gated `+0 B` sidecar updates repacked directly into `A_16` codeword buffers (`FTPiwlState`, surviving dequant cache clears) with `FP32` error-feedback, `87,040` native `BF16` continuous `RMSNorm` / `qkv.bias` valves on `L10..L26` (`ValveState`), `Plastic_PhiD_QMC` perturbations, `LOO-ROLL`, and `Protected FisherGate` QR nullspace projection.
-- **FP16 Fail-Fast Speculative Runner (`siliqwen/specdec.py`):**
-  - Two-stage `StaticCache` + zero-allocation replay `CUDAGraph` runner (`CudaGraphCausalRunner`, `run_fail_fast_speculative_decode`) truncating drafts early when `top1 - top2 < margin` and defaulting to `FP16` (10-bit mantissa) to prevent `BF16` 7-bit ULP tie-flips (`Track S171`).
-- **`P223c` `0`-ULP Canonical Binary Reduction (`siliqwen/canonical_reduce.py`, `kernels/canonical_hoist_sm86.cuh`):**
-  - Fixed-shape adjacent-pair (`buf[2i] + buf[2i+1]`) IEEE-754 `float32` binary reduction tree verified bit-for-bit (`0` ULP, `0xbe71fa60` golden vector in CI) across Python and C++20; `tree_reduce_128_sm86` mirrors the identical adjacent-pair structure, instantiates cleanly for `0`-spill verification under `nvcc -arch=sm_86` (`make check-zero-spill` when a local CUDA toolkit is installed; not run on GitHub CPU CI, and runtime CUDA execution requires `sm_86` hardware).
-- **Experimental Opt-In `SiliLoop` (`siliqwen/sililoop.py`):**
-  - *Experimental Stage-0 Spec (`EXPERIMENTAL_STAGE0_SPEC`):* Opt-in `L12..L18` (`7L`) `K in {1, 2, 3}` recurrence (`28L -> 35L / 42L` at `+0 B` bulk weights) with zero-initialized `BF16` rank-`16`/`32` `tanh` gates, `O(1)` 1-pass frame collapse, and contraction guards (`rho < (sqrt(5)-1)/2 ~= 0.6180`, `G_3(rho) <= 2`, step ratio `< 3/2`, cosine `>= 0.75`).
-- **Reference C / C++20 / CUDA `sm_86` Kernels (`kernels/`):**
-  - Standalone fixed-4-bit nibble-packed `A_16` + `Block-H4` reference GEMV kernels (`kernels/avx512_a16_blockh4.c` Intel AVX-512 VBMI/VNNI with portable scalar fallback, `kernels/sm86_a16_blockh4.cu` Ampere `sm_86` `dp4a`, plus `kernels/canonical_hoist_sm86.cuh`).
-  - *Kernel vs Container Scope:* The two GEMV reference kernels operate on fixed-4-bit `[-8, 7]` nibble-packed `A_16` weights (`sm86_a16_blockh4.cu` uses group-32 scales) and are byte-identical to `ahrazzle/SiliQwen-1.0/kernels/`; the shipped `siliquant-hf-v1` archive unpacked by `modeling_siliquant.py` uses variable `qham11 + qquot (k_bits in {2, 3, 4}) + CSR` overflow with group-128 scales.
+* **Sloane `Had.16.3` + Zero-Permutation `ActGram-EF` (`U-1`) + `L0`/`L27` `MXFP8` (`+4.893 dB` SQNR, `96.1%` GSM8K Loss Erased):**
+  * Interior layers `L1..L26` and tied `lm_head_g32` (`183` linears, `45,312,000` groups at `g=32`, `4.500 bpw`) use the pure-$\mathbb{Q}$ orthogonal Sloane `Had.16.3` transform (`rot_mode = 1`) paired with token-proportional `(0.9297, 0.0703)` activation-Gram Cholesky error feedback (`U-1`). Edge layers `L0` and `L27` (`14` linears, `2,924,544` groups at `g=32`, `8.25 bpw`) use `MXFP8` (`E4M3FN` + `UE8M0`).
+  * Across all `28/28` layers at matched `4.500 bpw`, `U-1` raises mean Output SQNR from `39.163 dB` (`Block-H4`) / `39.277 dB` (`Had.16.3`) to **`44.055 dB`** (`+4.893 dB` vs. `Block-H4`, `+4.778 dB` vs. `Had.16.3`, `28/28` positive layers, `p = 0.00025`).
+* **`203.89 tok/s` (`B=1`) & `1,430.17 tok/s` (`B=16`) Bare-Metal `sm_86` Engine (`kernels/siliqwen2_*`):**
+  * Fuses exact `int32_t` 3-limb radix-128 **`dp4a22`** GEMVs (`B=1`) and `FP16`-split `mma.sync.aligned.m16n8k16` Tensor Core GEMMs (`B=16`) across `49/49` CUDA kernels strictly at `<= 48` registers (`0 B` stack, `0 B` local, `0 B` spill, `0` SASS `LDL`/`STL` verified on bench, `.o`, and `.so`; `compute-sanitizer --tool memcheck` `0` errors).
+  * `B=1 (t=128)`: **`203.89 tok/s`** (`4.905 ms/tok`, `2.55x` vs. `SiliQwen 1.0` `79.84 tok/s`; `t=1024`: **`187.01 tok/s`**).
+  * `B=16 (t=128)`: **`1,430.17 tok/s`** (`11.187 ms/step`).
+* **Static `128K` / `B=16 @ 8K` Arena (`4,584.44 MiB`), `0 B` Dynamic Alloc, & Exact `.slqw v2` Parity:**
+  * Fits `B=1 @ 128K` (`pos=32767` and `pos=131071` verified finite) and `B=16 @ 8K` inside `4,584.44 MiB` layout (`4,986.06 MiB` live `cudaMemGetInfo <= 5,939.20 MiB`), cleanly rejects `B=16 @ 128K` (`58,344.44 MiB`), and allocates `0 B` dynamically over `1,000` decode steps.
+  * Direct `16 x 64` (`1,008`-token) held-out CUDA `--eval-nll` achieves **`3.0808`** vs. PyTorch `.slqw` **`3.0852`** (`|dNLL| = 0.0044 <= 0.05`, last-logit min `cos = 0.999426`); `64`-token `B=1` `cos = 0.999972` (`max_abs = 0.1429`), `B=16` `cos = 0.999971`, vs. Dense `BF16` `cos = 0.994237`.
+* **Inline `Hamming(72, 64)` SECDED + Arbitrary-`(B, t)` DED Rollback + `Murmur3-fmix32` `IRIS`:**
+  * Protects `U-1` 64-bit nibble words and `MXFP8` data + `UE8M0` scales in registers (`3/3` `B=1`, `4/4` `B=16`, `1/1` ECC, `1/1` MXFP8 data, and `1/1` MXFP8 scale SEC heals; `3/3` selftest DED traps; `1/1` `B=1 @ t=100` and `1/1` `B=16 @ t=5` live DED rollback traps), alongside 100%-coverage `255,950,400`-word device `IRIS` (`0x33c6ffad`), per-step `251,456`-word `IRIS` (`0xd38baf39`), and IEEE `CRC-32` (`header = 0x8df72e44`, `payload = 0x6ebcb007`) with `O_NOFOLLOW` + monotonic disjoint descriptor verification (`siliqwen/verify_v2.py`).
 
 ---
 
-## Verified Held-Out Pareto Table & Honest Scope Limits (Law 4)
+## Verified Evaluations & NVML Profile (`UNCONTROLLED_LAPTOP_NOT_CLAIMED`)
 
-All empirical hardware measurements below were executed on an RTX 3080 Laptop GPU (`sm_86`, `8 GiB` VRAM) with `energy_power_status = UNCONTROLLED_LAPTOP_NOT_CLAIMED` (no energy or Joule-efficiency claims are made for SiliQwen).
+All V2 empirical benchmarks ran on an `NVIDIA GeForce RTX 3080 Laptop GPU (8,192 MiB, sm_86)` (`357.14 GB/s` D2D bidirectional ceiling, `provenance_tag = UNCONTROLLED_LAPTOP_NOT_CLAIMED`). See [docs/V2_REPORT.md](docs/V2_REPORT.md) and [docs/V2_VERDICT.json](docs/V2_VERDICT.json) for full tables.
 
-### 1. Complete `SiliQwen 1.0` Pareto Progression (`Track S182f` / `EXP-Q79b` & `Track S182g` / `EXP-Q79c`)
+### Held-Out NLL & Output SQNR (Disjoint Splits, `BOS = 151643`, Uniform Token-Weighted)
 
-| Variant / Pareto Point | WT2 NLL | WT2 PPL | GSM8K NLL | GSM8K Pass@1 | CD GT NLL | CD Pass@1 | Size / Invariants |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `V0_Shipped_45bpw` (`4.5 bpw` `A_16` anchor) | 2.64225 | 14.0448 | 0.64160 | 7.81% | 0.53489 | 7.03% | `1,319,757,780 B` (`1.32 GB` / `1.23 GiB`), `0` SECDED |
-| `V1_SuperBase_F1b` (`QuadLPT + G1..G4 + L0/L27 MXFP8`) | 2.63809 | 13.9864 | 0.62831 | 9.38% | 0.54155 | 6.25% | In-memory `F1b` base (`~1.36 GB` config prior to ES), `0` SECDED |
-| `V2_F1b_L10_23_QO_16step` (`S182f`, seed `1753`) | 2.63621 | 13.9602 | 0.62775 | 6.25% | 0.53497 | 7.03% | `3`-seed CD mean `0.53866` |
-| **`SiliQwen 1.0` (`V3_F1b_L10_26_QO_Valves_16step`, seed `1753`)** | **2.63750** | **13.9783** | **0.62318** | **9.38%** | **0.52415** | 5.47% | **`1,359,683,413 B` (`1.36 GB` / `1.27 GiB`), `5.4494` quantized-linear-only bpw (`~7.05` full-file bpw), `0` SECDED, `0.0` reload diff, `+0 B` sidecar, `0 B` backprop** |
-| `S182g` `44`-step CD-pushed Pareto point (seed `1753`, `best_step=44`) | 2.64330 | 14.0595 | 0.62541 | 7.81% | **0.51340** | **7.03%** | `1,359,756,096 B` (`1.36 GB` / `1.27 GiB`), `5.4498` quantized-linear-only bpw, `0` SECDED, `0.0` reload diff, `+0 B` sidecar, `0 B` backprop |
+| Arm / Release | Mean SQNR (`4.5 bpw`) | `WT2 eval` NLL | `GSM8K eval` NLL | `Countdown eval` NLL | Artifact / Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| Dense `BF16` (`Qwen2.5-1.5B-Instruct`) | `—` | `2.8024` | `1.3222` | `2.5467` | `3,087,467,144 B` |
+| `Block-H4` (`4.500 bpw` anchor) | `39.163 dB` | `2.9899` | `1.4623` | `2.7924` | `4.500 bpw` baseline |
+| `Sloane Had.16.3` (`4.500 bpw`) | `39.277 dB` | `2.9988` | `1.4441` | `2.5709` | Pure-`Q` verified |
+| `U-1` (`Had.16.3 + ActGram-EF`, `4.500 bpw`) | **`44.055 dB`** | `2.8532` | `1.3287` | `2.5191` | `+4.893 dB` (`p = 0.00025`) |
+| **`SiliQwen 2.0` (`U-1 + L0/L27 MXFP8`)** | **`44.055 dB`** (`L1..26`) | **`2.8495`** | **`1.3276`** | **`2.5043`** | `912,714,688 B` (`96.1%` GSM8K loss erased) |
 
-- **Verified Structural & Hardware Receipts (`KG-V1 PASS`, `KG-V2 PASS`):**
-  - Released `ahrazzle/SiliQwen-1.0` artifact (`V3` seed `1753`): `model.safetensors = 1,359,683,413 B` (tied `lm_head` omitted, saving `466,747,392 B`), `5.4494` quantized-linear-only bpw (`L1..26` `A_16` `5.2339 bpw` + `L0/27` `MXFP8` `8.25 bpw`; full-checkpoint ratio including `BF16` embeddings/norms/biases across `1,543,714,304` params is `~7.05 bpw`), `+0 B` sidecar, `0 B` backprop activations, `0` SECDED syndrome errors, `0.0` cold-reload Countdown NLL diff, `4,662.1 MiB` peak VRAM (`4,988.0 MiB` reserved), `526.1 s` GPU wall.
-  - **Receipt Provenance Chain:** `S182f` `STAGE1_VERDICT.json` pinned `model.safetensors = 7b89e915890abe105433f7d9cb73ecdee641a6fc3ebcf73c0914be434205f699` and Stage-1 pre-release receipt SHA-256 `740a79af2da7ec4b226fd7b1608ba59931bf1c4804a6ef1949ad53ed460cce7f`; the shipped HF bundle receipt extends `file_sha256` to include full `LICENSE`, synced HF modules/kernels, refreshed READMEs, and `SHA256SUMS` while keeping the identical `model.safetensors` (`7b89e915...`).
-  - `L0..L9` exact prefix hoist: `0.0` hidden-state and logit diff, `1.5640x` single-step suffix speedup in `S182f` (`1.5688x` in `S182g`; `Track S180c` / `EXP-Q74e` `2P=16` rollout benchmark: `1.4915x`, exact `1.49145x`).
-  - `V3` (`16` updates, `N_PAIRS=5`) improved Countdown GT NLL across `3/3` seeds (`mean 0.52614`: `0.52580` / `0.52848` / `0.52415`, `best_step = 16/16`), GSM8K Gold NLL (`-0.01842` sel, `-0.01709` mean vs `V0`), and WT2 NLL (`-0.00475` sel, `-0.00437` mean vs `V0`).
-- **Honest `KG-V3` / `KG-P3` Scope Limits & Failure Modes:**
-  - `Track S182f` (`EXP-Q79b`) recorded `overall_stage1_verdict = FAIL` strictly because its preregistered Countdown target (`cd_gt_nll <= 0.45`) was not reached in `16` updates (`0.52415 > 0.45`, and Countdown `Pass@1` was `5.47%` vs `V0` `7.03%`).
-  - `Track S182g` (`EXP-Q79c`) restored `G1..G4` lattice-scale covariance (`g_n in [4.7814, 10.0]`) over `48` steps (`2` seeds, `484.9 s` GPU wall, `4,666.4 MiB` peak VRAM) and pushed Countdown to `0.51340` GT NLL / `7.03%` Pass@1 at `best_step = 44` (`2`-seed mean `0.52229`), trading `+0.0812` WT2 PPL (`14.0595`) and `+0.00223` GSM8K NLL (`0.62541`) relative to `V3 s1753`. `S182g` recorded `PARTIAL_PROMOTE_SELECTIVE` (`KG-P1 PASS`, `KG-P2 PASS`, `KG-P3 FAIL` on `cd_nll <= 0.49`, `Pass@1 >= 9.38%`, `wt2_ppl <= 14.02`). Accordingly, **`ahrazzle/SiliQwen-1.0` ships `V3 s1753`** as the balanced Pareto flagship, while `S182g` is reported above as the CD-pushed frontier point.
-  - Because `qham11` stores the `11` systematic Extended Hamming bits and reconstructs the `5` parity bits algebraically, `verify_syndrome=True` enforces codec/lattice consistency while end-to-end payload tamper integrity across `qquot`, `qham11`, and scales is enforced by `siliquant_verification_receipt.json` SHA-256 and `SHA256SUMS`.
+### Throughput & NVML Window (`100 Hz` `libnvidia-ml.so.1`)
 
-### 2. FP16 Fail-Fast Speculative Decoding (`Track S171` / `EXP-Q61b`, `0.5B-A16 -> 1.5B-A16`)
+| Workload / Regime | Graph Throughput | NVML Window (`tok/s`) | Peak Temp (`°C`) |
+| :--- | :---: | :---: | :---: |
+| `SiliQwen 1.0` `B=1` CUDA Graph | `79.84 tok/s` | `79.84` | `68 °C` |
+| **`SiliQwen 2.0` `B=1` (`t=128`, `rot=1`)** | **`203.89 tok/s`** | `201.29` | `66 °C` |
+| **`SiliQwen 2.0` `B=16` (`t=128`, `rot=1`)** | **`1,430.17 tok/s`** | `1,420.85` | `68 °C` |
 
-- **`SiliQuant A_16` (`FP16`, `failfast_k6_m2p0`):** **`97.98 tok/s`** vs `77.18 tok/s` target-only (**`1.2695x`** decode speedup, `1.249x` E2E), **`512/512 = 100.0%`** bit-exact across `8/8` held-out prompts (`alpha = 0.7632`), `5.079 GiB` peak alloc (`5.387 GiB` reserved).
-- **Honest `S171` Scope Limits:** `BF16` compute suffered 7-bit mantissa 1-ULP tie-flips (`43.16%` exact match on `SiliQuant A_16` `BF16`, `KILL_FALSIFIED`); dense `FP16` reached only `1.0834x` (`< 1.25x` gate); fixed `k in {2, 4, 6}` failed both `1.25x` and `100%` exactness under `FP16`.
+> Throughput and latency are uncontrolled laptop measurements (thermal state, ambient temperature, fan curve, and dynamic power limits vary). Laptop power, energy, and efficiency readings are not published here; they are withheld until a controlled rerun.
 
-### 3. Experimental `SiliLoop` Scope Boundary (`Track S182d` / `KG-3WAY`)
+### Honest Scope Limits
 
-- `siliqwen.sililoop` is an **experimental Stage-0 module** (`EXPERIMENTAL_STAGE0_SPEC`) verified with pure-CPU/PyTorch synthetic zero-init, contraction-guard, and `O(1)` frame-collapse tests; live `Qwen2.5-1.5B` GPU `SiliLoop` benchmarks have **not** been run yet.
-- Depth-looping `L12..L18` (`K = 1..3`) multiplies iterative compute at `+0 B` bulk weights (`+28.0 MiB/pass` KV @ `T=4096`) and **never** increases conditional MoE parametric capacity (it does not replicate `26.39B` `128`-expert knowledge).
+- **Static Weight-Payload `IRIS` + `CRC-32` vs. Dynamic `KV` Cache:** Static `Murmur3-fmix32` `IRIS` (`full = 0x33c6ffad`, `step = 0xd38baf39`) and full-payload IEEE `CRC-32` (`0x6ebcb007`) protect `U-1` `fp16` scales, `MXFP8` scales, quantized weights, norms/biases, and `inv_freq` (`100%` of `.slqw` arrays). Mutable runtime `BF16` KV cache (`d_p5`) is **not** covered by static `.slqw` `IRIS`/`CRC-32`; it is guarded by strict `0 <= pos < T_cap` bounds and arbitrary-`(B, t)` `kv_slot_snap_or_restore_sm86` DED rollback.
+- **Stage-A NLL vs. End-to-End CUDA Parity:** Held-out `WT2`/`GSM8K`/`Countdown` NLL tables score PyTorch float/BF16 attention over the exact quantized `.slqw` weights, paired with direct `16 x 64` (`1,008`-token) CUDA `--eval-nll` parity (`3.0808` vs. `3.0852`, `|dNLL| = 0.0044`).
+- **Experimental `SiliLoop` (`siliqwen/sililoop.py`):** Remains an experimental Stage-0 specification (`EXPERIMENTAL_STAGE0_SPEC`) with CPU/PyTorch synthetic checks only.
 
 ---
 
@@ -76,32 +63,36 @@ All empirical hardware measurements below were executed on an RTX 3080 Laptop GP
 The core pure-Python package has **zero runtime dependencies** (`Python >= 3.11`). PyTorch/Transformers features are optional (`pip install -e ".[torch]"`).
 
 ```bash
-# 1. Pure-CPU 3x -I isolated R4 parity suite (zero external deps, zero bare asserts)
+# 1. Pure-CPU 3x -I isolated parity suites (V1 + V2, zero external deps, zero bare asserts)
 python3 -I -B tests/test_siliqwen_cpu.py
 python3 -I -O -B tests/test_siliqwen_cpu.py
 python3 -I -B -W error tests/test_siliqwen_cpu.py
 
-# 2. Optional synthetic PyTorch CPU parity suite (when [torch] extra is installed)
-CUDA_VISIBLE_DEVICES="" python3 -I -B tests/test_siliqwen_torch.py
+python3 -I -B tests/test_siliqwen_v2_cpu.py
+python3 -I -O -B tests/test_siliqwen_v2_cpu.py
+python3 -I -B -W error tests/test_siliqwen_v2_cpu.py
 
-# 3. Optional portable C & C++20 canonical reduction self-tests
-make test-cpu
+# 2. Portable C & C++20 reference and V2 arena self-tests
+make test-cpu && make clean
+
+# 3. Bare-metal sm_86 49-kernel <=48-reg / 0-spill SASS audit (requires local CUDA toolkit)
+make audit-sass && make v2-test-cpu && make clean
 ```
 
 ---
 
 ## Custom Infrastructure Stack & Source Repositories
 
-| Stack Layer | Component | Role in SiliQwen 1.0 | Public Repository |
+| Stack Layer | Component | Role in SiliQwen 2.0 | Public Repository |
 | :--- | :--- | :--- | :--- |
-| **Inference & ES Stack** | **SiliQwen** | `A_16-BlockH4`, `G1..G4`, `MXFP8` cliff protection, `L0..9` hoist, `+0 B` `FT_PIWL`, `S171` SpecDec, `P223c`, `SiliLoop` | [`Moissanite-Labs/siliqwen`](https://github.com/Moissanite-Labs/siliqwen) |
-| **Lattice Quantization & ECC** | **SiliQuant** | Extended Hamming `[16, 11, 4]` `A_16` + `BlockH4` quantization & `siliquant-hf-v1` format | [`Moissanite-Labs/siliquant`](https://github.com/Moissanite-Labs/siliquant) |
-| **Bare-Metal Silicon Kernels** | **SiliKernels** | Zero-spill Ampere `sm_86` `dp4a` CUDA & Intel `AVX-512` VBMI/VNNI C11 kernels | [`Moissanite-Labs/silikernels`](https://github.com/Moissanite-Labs/silikernels) |
-| **Verified Zero-Spill Compiler** | **HoloEmit** | Pure-`Init` `Lean 4.36.0` compiler for zero-spill `sm_86` PTX & `AVX-512` `[16, 11, 4]` decoders | [`Moissanite-Labs/holoemit`](https://github.com/Moissanite-Labs/holoemit) |
+| **Inference & Quantization Stack** | **SiliQwen** | `U-1` (`Sloane Had.16.3 + ActGram-EF`), `.slqw v2` verifier, & `49`-kernel `sm_86` CUDA Graph engine | [`Moissanite-Labs/siliqwen`](https://github.com/Moissanite-Labs/siliqwen) |
+| **Lattice Quantization & ECC** | **SiliQuant** | Extended Hamming `[16, 11, 4]` `A_16` + `Sloane Had.16.3` / `MXFP8` quantization toolkit | [`Moissanite-Labs/siliquant`](https://github.com/Moissanite-Labs/siliquant) |
+| **Bare-Metal Silicon Kernels** | **SiliKernels** | Zero-spill Ampere `sm_86` `dp4a22` / `mma.m16n8k16` & `AVX-512` VBMI/VNNI kernels | [`Moissanite-Labs/silikernels`](https://github.com/Moissanite-Labs/silikernels) |
+| **Verified Zero-Spill Compiler** | **HoloEmit** | Pure-`Init` `Lean 4.36.0` compiler for zero-spill `sm_86` PTX & `AVX-512` decoders | [`Moissanite-Labs/holoemit`](https://github.com/Moissanite-Labs/holoemit) |
 | **Metrology & Runtime Telemetry** | **SiliSense** | Pure-stdlib silicon physics metrology & fault-canary telemetry | [`Moissanite-Labs/silisense`](https://github.com/Moissanite-Labs/silisense) |
 | **Bounded Adaptation & Rollback** | **ML Weft / Weft-Loom** | Deterministic weight-space bounds & zero-drift rollback | [`Moissanite-Labs/weft`](https://github.com/Moissanite-Labs/weft) · [`Moissanite-Labs/weft-loom`](https://github.com/Moissanite-Labs/weft-loom) |
 | **Workbench OS & Exoskeleton** | **ML-OS / Aletheion** | Research workbench OS & host hardware exoskeleton | [`Moissanite-Labs/ml-os`](https://github.com/Moissanite-Labs/ml-os) · [`Foundation-0/aletheion`](https://github.com/Foundation-0/aletheion) |
-| **Verification & Audit Harness** | **Aletheia** | 3-mode `-I` parity, R1–R5 gates, & leak/safety scanning (`audit-check`) | [`Foundation-0/aletheia`](https://github.com/Foundation-0/aletheia) |
+| **Verification & Audit Harness** | **Aletheia** | 3-mode `-I` parity, isolated verification, & leak/safety scanning | [`Foundation-0/aletheia`](https://github.com/Foundation-0/aletheia) |
 | **Five-Layer Stack Blueprint** | **Siliconcordat** | Open L1–L5 stack specification | [`siliconcordat/.github`](https://github.com/siliconcordat/.github) |
 
 ---
@@ -109,4 +100,4 @@ make test-cpu
 ## License & Upstream Attribution
 
 - **Repository License:** Apache License 2.0 ([LICENSE](LICENSE)).
-- **Upstream Model Attribution:** SiliQwen 1.0 derives from [`Qwen/Qwen2.5-1.5B`](https://huggingface.co/Qwen/Qwen2.5-1.5B) under the inherited **Apache License 2.0** — see [NOTICE_UPSTREAM_LICENSE.txt](NOTICE_UPSTREAM_LICENSE.txt).
+- **Upstream Model Attribution:** SiliQwen 2.0 derives from [`Qwen/Qwen2.5-1.5B-Instruct`](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct) (`SiliQwen 1.0` from [`Qwen/Qwen2.5-1.5B`](https://huggingface.co/Qwen/Qwen2.5-1.5B)) under the inherited **Apache License 2.0** — see [NOTICE_UPSTREAM_LICENSE.txt](NOTICE_UPSTREAM_LICENSE.txt).

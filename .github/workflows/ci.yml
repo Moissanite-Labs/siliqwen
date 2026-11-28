@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Hygiene, leak, CRLF, and zero-bare-assert check
+      - name: Hygiene, leak, CRLF, zero-weights, zero-internal-ID, and zero-bare-assert check
         run: |
           python3 -I -B - <<'PY'
           import ast
@@ -29,20 +29,38 @@ jobs:
           slash = chr(47)
           rx_home = re.compile(slash + "ho" + "me" + slash + r"[A-Za-z0-9._-]+")
           rx_users = re.compile(slash + "Us" + "ers" + slash + r"[A-Za-z0-9._-]+")
+          rx_internal = re.compile(
+              r"(?:(?i:\btr" + r"ack[-_ ]s\d+[a-z0-9_-]*\b)"
+              r"|\bEX" + r"P-Q\d+[A-Za-z0-9_-]*\b"
+              r"|\bK" + r"G-[A-Z0-9][A-Z0-9_-]*\b"
+              r"|\bSO" + r"P-\d+[A-Za-z0-9-]*\b"
+              r"|\bC" + r"S-\d+[A-Za-z0-9-]*\b"
+              r"|\bAU" + r"DIT-(?:S\d+|\d+)[A-Za-z0-9._-]*\b"
+              r"|exped" + "ition/tra" + "ck-"
+              r"|Pro" + "jects/exped" + "ition"
+              r"|\b(?:kai" + r"zen-v\d+|carto" + r"grapher-p\d+|cor" + r"pus-p\d+|coun" + r"cil-router|swa" + r"rm_wait|alet" + r"heia-snaps|alet" + r"heia_mut_|fa" + r"st_mut_)\b"
+              r"|(?<![/A-Za-z0-9_])#[345]\d{3}\b)"
+          )
+          text_exts = {".py", ".md", ".txt", ".json", ".yml", ".yaml", ".toml", ".c", ".cpp", ".hpp", ".cu", ".cuh"}
           for p in sorted(root.rglob("*")):
               if ".git" in p.parts:
                   continue
               if p.is_symlink():
                   raise SystemExit(f"Symlink forbidden: {p}")
-              if p.name == "__pycache__" or p.suffix in (".pyc", ".pyo", ".safetensors", ".so", ".o"):
+              if p.name == "__pycache__" or p.suffix in (".pyc", ".pyo", ".safetensors", ".slqw", ".slgb", ".bin", ".pt", ".pth", ".so", ".o"):
                   raise SystemExit(f"Forbidden build/weight artifact: {p}")
-              if p.is_file() and p.suffix in (".py", ".md", ".txt", ".json", ".yml", ".yaml", ".toml", ".c", ".cu", ".cuh"):
+              if p.is_file():
                   raw = p.read_bytes()
+                  if raw[:4] == b"\x7fELF":
+                      raise SystemExit(f"ELF binary forbidden: {p}")
+              if p.is_file() and (p.suffix in text_exts or p.name == "Makefile"):
                   if b"\r" in raw:
                       raise SystemExit(f"CRLF line ending in {p}")
                   txt = raw.decode("utf-8")
                   if rx_home.search(txt) or rx_users.search(txt):
                       raise SystemExit(f"Host user path leak in {p}")
+                  if rx_internal.search(txt):
+                      raise SystemExit(f"Internal ID leak in {p}")
                   if p.suffix == ".py":
                       tree = ast.parse(txt, filename=str(p))
                       for node in ast.walk(tree):
@@ -51,13 +69,15 @@ jobs:
           print("HYGIENE_PASS=1")
           PY
 
-      - name: Compile and run portable C and C++20 canonical kernel self-tests
+      - name: Compile and run portable C and C++20 kernel self-tests
+        run: |
+          make test-cpu
+          make clean
+
+      - name: Verify 0-ULP C++20 vs Python parity and run 3x -I isolated parity suites
         run: |
           mkdir -p /tmp/siliqwen-ci-build
-          gcc -O3 -Wall -Wextra -Werror kernels/avx512_a16_blockh4.c -lm -o /tmp/siliqwen-ci-build/avx512_a16_blockh4
-          gcc -O3 -mavx512f -mavx512bw -mavx512vbmi -mavx512vnni -mavx512vpopcntdq -Wall -Wextra -Werror -c kernels/avx512_a16_blockh4.c -o /tmp/siliqwen-ci-build/avx512_intrinsics.o
           g++ -O3 -std=c++20 -Wall -Wextra -Werror -DSILIQWEN_CANONICAL_HOST_SELFTEST -x c++ kernels/canonical_hoist_sm86.cuh -lm -o /tmp/siliqwen-ci-build/canonical_reduce_cpp20_test
-          /tmp/siliqwen-ci-build/avx512_a16_blockh4
           CPP_OUT="$(/tmp/siliqwen-ci-build/canonical_reduce_cpp20_test)"
           echo "$CPP_OUT"
           python3 -I -B - "$CPP_OUT" <<'PY'
@@ -81,12 +101,17 @@ jobs:
           PY
           rm -rf /tmp/siliqwen-ci-build
 
-      - name: Run 3x -I isolated parity pure-CPU test suite
-        run: |
-          python3 -I -B tests/test_siliqwen_cpu.py > /tmp/r4_b.out
-          python3 -I -O -B tests/test_siliqwen_cpu.py > /tmp/r4_ob.out
-          python3 -I -B -W error tests/test_siliqwen_cpu.py > /tmp/r4_werr.out
-          cmp -s /tmp/r4_b.out /tmp/r4_ob.out
-          cmp -s /tmp/r4_b.out /tmp/r4_werr.out
-          rm -f /tmp/r4_b.out /tmp/r4_ob.out /tmp/r4_werr.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -B tests/test_siliqwen_cpu.py > /tmp/r4_v1_b.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -O -B tests/test_siliqwen_cpu.py > /tmp/r4_v1_ob.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -B -W error tests/test_siliqwen_cpu.py > /tmp/r4_v1_werr.out
+          cmp -s /tmp/r4_v1_b.out /tmp/r4_v1_ob.out
+          cmp -s /tmp/r4_v1_b.out /tmp/r4_v1_werr.out
+
+          CUDA_VISIBLE_DEVICES="" python3 -I -B tests/test_siliqwen_v2_cpu.py > /tmp/r4_v2_b.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -O -B tests/test_siliqwen_v2_cpu.py > /tmp/r4_v2_ob.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -B -W error tests/test_siliqwen_v2_cpu.py > /tmp/r4_v2_werr.out
+          cmp -s /tmp/r4_v2_b.out /tmp/r4_v2_ob.out
+          cmp -s /tmp/r4_v2_b.out /tmp/r4_v2_werr.out
+          cat /tmp/r4_v2_b.out
+          rm -f /tmp/r4_v1_b.out /tmp/r4_v1_ob.out /tmp/r4_v1_werr.out /tmp/r4_v2_b.out /tmp/r4_v2_ob.out /tmp/r4_v2_werr.out
           echo "R4_3X_ISOLATED_PARITY_PASS=1"

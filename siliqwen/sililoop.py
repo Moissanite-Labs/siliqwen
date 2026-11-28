@@ -1,4 +1,4 @@
-"""EXPERIMENTAL Opt-In SiliLoop (Track S182d): Laminar-Basin K=1..3 Recurrence (L12..18, rho < 0.6180).
+"""EXPERIMENTAL Opt-In SiliLoop: Laminar-Basin K=1..3 Recurrence (L12..18, rho < 0.6180).
 
 Status: EXPERIMENTAL_STAGE0_SPEC (pure-Python + PyTorch algebraic / guard / zero-init checks
 verified; live 1.5B GPU training benchmarks are NOT yet run — Law 4 scope disclosure).
