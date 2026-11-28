@@ -1,0 +1,432 @@
+{
+  "baseline_siliqwen_v1": {
+    "artifact": "SiliQwen 1.0 (ahrazzle/SiliQwen-1.0)",
+    "b1_cudagraph_avg_w": 78.002,
+    "b1_cudagraph_j_per_tok": 0.97827,
+    "b1_cudagraph_toks": 79.84,
+    "effective_packed_bpw": 5.4498,
+    "provenance_tag": "UNCONTROLLED_LAPTOP_NOT_CLAIMED"
+  },
+  "bench_metrics": {
+    "arena_b16_128k_rejected": true,
+    "arena_b16_8k_layout_mib": 4584.435791,
+    "arena_b1_128k_layout_mib": 4584.435791,
+    "b16_t128_ms": 11.187456,
+    "b16_t128_toks": 1430.173206,
+    "b1_t1024_ms": 5.347328,
+    "b1_t1024_toks": 187.009281,
+    "b1_t128_ms": 4.904576,
+    "b1_t128_toks": 203.891231,
+    "bos_multi_row_trap": 1,
+    "bos_violations_cnt": 0,
+    "canary_checksum_ok": true,
+    "canary_step_ctr_last": 1,
+    "d2d_bidir_gbps": 357.144414,
+    "d2d_copy_gbps": 178.572207,
+    "device_mem_info_b1_128k_mib": 4986.0625,
+    "dynamic_vram_delta_bytes_1k": 0,
+    "iris_fmix32_trap": 1,
+    "iris_full_trap": 1,
+    "iris_mismatch_cnt": 0,
+    "iris_poisoned": 0,
+    "loaded_ded_rollback_b1": 1,
+    "loaded_ded_rollback_b16": 1,
+    "max_128k_vram_mib": 5939.2,
+    "mxfp8_scale_secded_sec": 1,
+    "mxfp8_secded_sec": 1,
+    "nvml_b16_t128": {
+      "energy_j_per_tok": 0.056258,
+      "energy_tok_per_j": 17.775244,
+      "energy_wh_run": 0.033755,
+      "nvml_avg_power_w": 79.934124,
+      "nvml_hz": 99.985641,
+      "nvml_samples": 152,
+      "nvml_window_toks": 1420.848578,
+      "peak_temp_c": 68.0,
+      "provenance_tag": "UNCONTROLLED_LAPTOP_NOT_CLAIMED"
+    },
+    "nvml_b1_t128": {
+      "energy_j_per_tok": 0.354999,
+      "energy_tok_per_j": 2.81691,
+      "energy_wh_run": 0.030175,
+      "nvml_avg_power_w": 71.458461,
+      "nvml_hz": 99.988192,
+      "nvml_samples": 152,
+      "nvml_window_toks": 201.292019,
+      "peak_temp_c": 66.0,
+      "provenance_tag": "UNCONTROLLED_LAPTOP_NOT_CLAIMED"
+    },
+    "pos131071_verified": true,
+    "pos32767_verified": true,
+    "pos_oob_trap": 1,
+    "rot_mode": 1,
+    "schema": "aletheia.siliqwen_v2_sm86_bench.v1",
+    "secded_b16_sec": 4,
+    "secded_b1_sec": 3,
+    "secded_ded_cnt": 0,
+    "secded_ecc_sec": 1,
+    "secded_sec_cnt": 0,
+    "selftest_secded_ded": 3
+  },
+  "cuda_parity": {
+    "b16_slqw_cosine": 0.9999711386219431,
+    "b1_bf16_cosine": 0.9942372436075143,
+    "b1_slqw_cosine": 0.9999715987093749,
+    "b1_slqw_max_abs": 0.1428985595703125,
+    "cuda_heldout_subset_last_logit_cosine": 0.9994257537285389,
+    "cuda_heldout_subset_nll": 3.080806134,
+    "cuda_vs_py_heldout_nll_abs_diff": 0.004439480126818385,
+    "heldout_subset_seq_len": 64,
+    "heldout_subset_seqs": 16,
+    "heldout_subset_target_tokens": 1008,
+    "passed": true,
+    "prompt_len": 64,
+    "py_slqw_heldout_subset_nll": 3.0852456141268183
+  },
+  "decision": "PROMOTE_U1",
+  "energy_power_status": "UNCONTROLLED_LAPTOP_NOT_CLAIMED",
+  "gates": {
+    "quality_sqnr_nll_pass": true,
+    "runtime_sass_parity_fault_pass": true
+  },
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "model_snapshot": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+  "nll_metrics": {
+    "arm_a_block_h4": {
+      "countdown_cal": {
+        "nll": 2.797132489919931,
+        "ppl": 16.397559125132766,
+        "target_tokens": 1778
+      },
+      "countdown_eval": {
+        "nll": 2.7923967793102116,
+        "ppl": 16.320088614156347,
+        "target_tokens": 1794
+      },
+      "gsm8k_cal": {
+        "nll": 0.9256742280148915,
+        "ppl": 2.5235691479177356,
+        "target_tokens": 11999
+      },
+      "gsm8k_eval": {
+        "nll": 1.4622980766764406,
+        "ppl": 4.315866332444765,
+        "target_tokens": 11574
+      },
+      "wt2_cal": {
+        "nll": 2.70135009616029,
+        "ppl": 14.899834360732951,
+        "target_tokens": 12240
+      },
+      "wt2_eval": {
+        "nll": 2.9899364695829505,
+        "ppl": 19.884419185992314,
+        "target_tokens": 12240
+      }
+    },
+    "arm_b_sloane_had163": {
+      "countdown_cal": {
+        "nll": 2.5400024624321405,
+        "ppl": 12.679702193701647,
+        "target_tokens": 1778
+      },
+      "countdown_eval": {
+        "nll": 2.570907879832596,
+        "ppl": 13.077692025796054,
+        "target_tokens": 1794
+      },
+      "gsm8k_cal": {
+        "nll": 0.9218508204337666,
+        "ppl": 2.5139389363496103,
+        "target_tokens": 11999
+      },
+      "gsm8k_eval": {
+        "nll": 1.4441493660422708,
+        "ppl": 4.238245413564756,
+        "target_tokens": 11574
+      },
+      "wt2_cal": {
+        "nll": 2.7357879389345254,
+        "ppl": 15.421890157562549,
+        "target_tokens": 12240
+      },
+      "wt2_eval": {
+        "nll": 2.9987564685297947,
+        "ppl": 20.060575449333495,
+        "target_tokens": 12240
+      }
+    },
+    "arm_c_u1_plus_l0_l27_mxfp8": {
+      "countdown_cal": {
+        "nll": 2.4964690642898613,
+        "ppl": 12.139554211099334,
+        "target_tokens": 1778
+      },
+      "countdown_eval": {
+        "nll": 2.5043124620996857,
+        "ppl": 12.235143948130585,
+        "target_tokens": 1794
+      },
+      "gsm8k_cal": {
+        "nll": 0.6623473206761777,
+        "ppl": 1.9393392468957802,
+        "target_tokens": 11999
+      },
+      "gsm8k_eval": {
+        "nll": 1.3275780461088702,
+        "ppl": 3.771896955413177,
+        "target_tokens": 11574
+      },
+      "wt2_cal": {
+        "nll": 2.5739556256462546,
+        "ppl": 13.117610306407043,
+        "target_tokens": 12240
+      },
+      "wt2_eval": {
+        "nll": 2.849540099599003,
+        "ppl": 17.27983301074193,
+        "target_tokens": 12240
+      }
+    },
+    "arm_c_u1_sloane_had163_actgram_ef": {
+      "countdown_cal": {
+        "nll": 2.511881728542401,
+        "ppl": 12.328106397566232,
+        "target_tokens": 1778
+      },
+      "countdown_eval": {
+        "nll": 2.519109519694827,
+        "ppl": 12.417534169225368,
+        "target_tokens": 1794
+      },
+      "gsm8k_cal": {
+        "nll": 0.6600496851808777,
+        "ppl": 1.9348884672972975,
+        "target_tokens": 11999
+      },
+      "gsm8k_eval": {
+        "nll": 1.3286504895447737,
+        "ppl": 3.7759442714147404,
+        "target_tokens": 11574
+      },
+      "wt2_cal": {
+        "nll": 2.573581501081878,
+        "ppl": 13.112703604081666,
+        "target_tokens": 12240
+      },
+      "wt2_eval": {
+        "nll": 2.8531524683135787,
+        "ppl": 17.342367018848677,
+        "target_tokens": 12240
+      }
+    },
+    "ref_bf16": {
+      "countdown_cal": {
+        "nll": 2.5401007477424544,
+        "ppl": 12.680948483411425,
+        "target_tokens": 1778
+      },
+      "countdown_eval": {
+        "nll": 2.5466634692954377,
+        "ppl": 12.76444369557676,
+        "target_tokens": 1794
+      },
+      "gsm8k_cal": {
+        "nll": 0.5864474212877928,
+        "ppl": 1.7975909749899572,
+        "target_tokens": 11999
+      },
+      "gsm8k_eval": {
+        "nll": 1.3221769449890886,
+        "ppl": 3.7515794763147357,
+        "target_tokens": 11574
+      },
+      "wt2_cal": {
+        "nll": 2.550873455970116,
+        "ppl": 12.81829511077656,
+        "target_tokens": 12240
+      },
+      "wt2_eval": {
+        "nll": 2.8023984722062654,
+        "ppl": 16.484136137462443,
+        "target_tokens": 12240
+      }
+    }
+  },
+  "nvml_disclaimer": "Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).",
+  "overall_pass": true,
+  "prereg_sha256": "e6646616f2d8865d4085cc2abadbf81f6f57b858c2ac1f11ee6048ba00a1027f",
+  "release": "SiliQwen-2.0",
+  "sass_audit": {
+    "bench": {
+      "cuobj_max_reg": 48,
+      "kernels": 49,
+      "ldl_stl_count": 0,
+      "max_local_bytes": 0,
+      "max_stack_bytes": 0,
+      "passed": true,
+      "ptx_max_reg": 48
+    },
+    "obj": {
+      "cuobj_max_reg": 48,
+      "kernels": 49,
+      "ldl_stl_count": 0,
+      "max_local_bytes": 0,
+      "max_stack_bytes": 0,
+      "passed": true,
+      "ptx_max_reg": 48
+    },
+    "so": {
+      "cuobj_max_reg": 48,
+      "kernels": 49,
+      "ldl_stl_count": 0,
+      "max_local_bytes": 0,
+      "max_stack_bytes": 0,
+      "passed": true,
+      "ptx_max_reg": 48
+    }
+  },
+  "schema": "aletheia.siliqwen_v2_verdict.v1",
+  "slqw_artifact": {
+    "iris_full_device_fmix32": "0x33c6ffad",
+    "iris_full_words": 255950400,
+    "iris_golden_crc32": "0x8df72e44",
+    "iris_step_device_fmix32": "0xd38baf39",
+    "iris_step_words": 251456,
+    "slqw_bytes": 912714688,
+    "slqw_sha256": "b3746ebdf3a2bc6849373938b5a1e354e10d192b60a210deb95838d3ef3a0564",
+    "total_mxfp8_groups": 2924544,
+    "total_payload_crc32": "0x6ebcb007",
+    "total_u4_groups": 45312000
+  },
+  "sqnr_summary": {
+    "ci95_c_minus_a": {
+      "ci95_high": 7.032721257337363,
+      "ci95_low": 3.162370184851418,
+      "mean_delta": 4.8925762385818246,
+      "n": 28,
+      "perm_p_value": 0.00024993751562109475,
+      "positive_layers": 28
+    },
+    "ci95_c_minus_b": {
+      "ci95_high": 7.020423891628119,
+      "ci95_low": 2.9653493755271794,
+      "mean_delta": 4.778294493158259,
+      "n": 28,
+      "perm_p_value": 0.00024993751562109475,
+      "positive_layers": 28
+    },
+    "delta_c_minus_a_db": 4.892576238581832,
+    "delta_c_minus_b_db": 4.778294493158263,
+    "layerwise": {
+      "arm_a_block_h4": [
+        16.587463183671822,
+        19.42162732048892,
+        27.250488453582513,
+        44.321032798761635,
+        44.97696035214438,
+        45.07352530406388,
+        46.076361348074066,
+        45.700879446325295,
+        46.1949210522474,
+        46.108433603770045,
+        45.48143152884457,
+        45.84972428345591,
+        46.17021773481861,
+        46.072918343211725,
+        45.39827673287111,
+        45.02581009338038,
+        44.94741793827136,
+        43.736479425068566,
+        42.690984355353486,
+        40.97117494246535,
+        40.81276267933019,
+        39.599720048675465,
+        38.68561609313027,
+        37.54814865960657,
+        36.84988159519391,
+        35.69736072987815,
+        15.93472601749324,
+        23.372270683803006
+      ],
+      "arm_b_sloane_had163": [
+        16.787273064151165,
+        18.53161256581849,
+        26.781751136654893,
+        44.455899160928126,
+        45.15566062492111,
+        45.11375118215153,
+        46.09637293634422,
+        45.999336078430474,
+        46.388659971726305,
+        46.338024713090675,
+        45.82647222838784,
+        46.043526201730494,
+        46.346346279435984,
+        46.27073916708597,
+        45.583528670910376,
+        45.01049966377675,
+        45.03919940868965,
+        43.898662650163374,
+        43.022867728307254,
+        41.20305673522873,
+        40.91918451401193,
+        39.65918350524654,
+        38.833592127936555,
+        37.737516083128405,
+        36.86807531341927,
+        35.8231810698599,
+        16.353129235089824,
+        23.6694016032158
+      ],
+      "arm_c_u1_sloane_had163_actgram_ef": [
+        22.981966299606242,
+        41.90004750458432,
+        49.07006270115837,
+        49.81060852750162,
+        48.43838756794013,
+        49.26144590382297,
+        48.54429322532886,
+        48.57762593727691,
+        48.59651521259703,
+        48.475829681407426,
+        47.969178632137584,
+        48.78416911970785,
+        48.8331294507052,
+        48.965829870953115,
+        48.01633377953393,
+        47.587627236182385,
+        47.66363848564034,
+        46.61295696270598,
+        45.408758825583135,
+        43.65563656607053,
+        43.17722341851141,
+        42.35813074476752,
+        41.24565957094791,
+        40.39752097728616,
+        39.38524778493314,
+        38.25205239184967,
+        30.05876512871356,
+        29.52010792081959
+      ]
+    },
+    "mean_arm_a_block_h4_db": 39.162736240999344,
+    "mean_arm_b_had163_db": 39.27701798642291,
+    "mean_arm_c_u1_db": 44.055312479581175,
+    "num_layers": 28
+  },
+  "stage_a_stats": {
+    "actgram_mix_weights": [
+      0.9296758675982133,
+      0.07032413240178674
+    ],
+    "ef_clamp_sat_rate": 1.1519404250851802e-05,
+    "effective_linear_bpw": 4.727359572029041,
+    "effective_slqw_bpw": 4.7304108685730055,
+    "matched_arms_bpw": 4.5,
+    "peak_cpu_rss_gib": 5.093097686767578,
+    "peak_gpu_vram_gib": 3.9304280281066895,
+    "stage_a_wall_s": 255.40907676200732,
+    "total_linear_params": 1543569408
+  }
+}

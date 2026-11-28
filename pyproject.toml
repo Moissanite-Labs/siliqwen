@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "siliqwen"
-version = "1.0.0"
-description = "SiliQwen 1.0: SiliQuant A_16-BlockH4 + G1..G4 zero-drift gauges, L0/L27 MXFP8 cliff protection, L0..9 prefix hoisting, +0 B in-loop FT_PIWL, FP16 Fail-Fast speculative decoding, P223c canonical reduction, and experimental opt-in SiliLoop."
+version = "2.0.0"
+description = "SiliQwen 2.0: Bare-metal 49-kernel zero-spill sm_86 CUDA Graph engine with Sloane Had.16.3 + Zero-Perm ActGram-EF (U-1), L0/L27 MXFP8 cliff protection, Hamming(72,64) SECDED + DED rollback, and Murmur3-fmix32 IRIS."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
@@ -13,9 +13,12 @@ dependencies = []
 keywords = [
     "quantization",
     "a16-lattice",
+    "sloane-hadamard",
+    "actgram-error-feedback",
     "mxfp8",
-    "evolution-strategies",
-    "speculative-decoding",
+    "secded",
+    "cuda-sm86",
+    "zero-spill",
     "qwen2",
     "siliquant",
 ]
@@ -44,10 +47,11 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/Moissanite-Labs/siliqwen"
 Repository = "https://github.com/Moissanite-Labs/siliqwen"
-Model = "https://huggingface.co/ahrazzle/SiliQwen-1.0"
+Model = "https://huggingface.co/ahrazzle/SiliQwen-2.0"
 
 [project.scripts]
 siliqwen-dequant = "siliqwen.dequant:main"
+siliqwen2-verify = "siliqwen.verify_v2:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

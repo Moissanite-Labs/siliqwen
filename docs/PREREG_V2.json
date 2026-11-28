@@ -1,0 +1,118 @@
+{
+  "architecture": {
+    "bos_token_id": 151643,
+    "eos_token_ids": [
+      151645,
+      151643
+    ],
+    "ext_ctx_tested": 131072,
+    "head_dim": 128,
+    "hidden_size": 1536,
+    "interm_size": 8960,
+    "layer_linear_count": 196,
+    "native_max_position_embeddings": 32768,
+    "num_attention_heads": 12,
+    "num_key_value_heads": 2,
+    "num_layers": 28,
+    "pad_token_id": 151643,
+    "rms_norm_eps": 1e-06,
+    "rope_theta": 1000000.0,
+    "tie_word_embeddings": true,
+    "total_linear_count_with_lm_head": 197,
+    "vocab_size": 151936
+  },
+  "arms": {
+    "arm_a": "arm_a_block_h4",
+    "arm_b": "arm_b_sloane_had163",
+    "arm_c": "arm_c_u1_sloane_had163_actgram_ef",
+    "arm_c_mxfp8": "arm_c_u1_plus_l0_l27_mxfp8",
+    "bpw": 4.5,
+    "cliff_layers_mxfp8": [
+      0,
+      27
+    ],
+    "cliff_mxfp8_bpw": 8.25,
+    "ecc_code": "Hamming(72,64) SECDED (all U-1 64b words + MXFP8 data & ue8m0 scale)",
+    "group_size": 32
+  },
+  "baseline_siliqwen_v1": {
+    "artifact": "SiliQwen 1.0 (ahrazzle/SiliQwen-1.0)",
+    "b1_cudagraph_avg_w": 78.002,
+    "b1_cudagraph_j_per_tok": 0.97827,
+    "b1_cudagraph_toks": 79.84,
+    "effective_packed_bpw": 5.4498,
+    "provenance_tag": "UNCONTROLLED_LAPTOP_NOT_CLAIMED"
+  },
+  "kill_gates": {
+    "quality_sqnr_nll_pass": {
+      "min_sqnr_gain_db_vs_a_and_b": 2.0,
+      "require_all_28_layers_positive": true,
+      "require_strict_countdown_eval_nll_reduction": true,
+      "require_strict_gsm8k_eval_nll_reduction": true,
+      "require_strict_wt2_eval_nll_reduction": true
+    },
+    "runtime_sass_parity_fault_pass": {
+      "dynamic_decode_alloc_bytes": 0,
+      "iris_poisoned": 0,
+      "max_128k_static_vram_mib": 5939.2,
+      "max_ldl_stl_count": 0,
+      "max_ptxas_registers": 48,
+      "max_spill_bytes": 0,
+      "min_b16_toks": 600.0,
+      "min_b1_toks": 100.0,
+      "min_cuda_parity_cosine": 0.999,
+      "must_beat_siliqwen_v1_b1_toks": 79.84,
+      "must_beat_siliqwen_v1_j_per_tok": 0.97827,
+      "require_nvml_100hz_uncontrolled_laptop_disclaimer": true,
+      "require_sec_ded_iris_all_pass": true,
+      "secded_ded_cnt": 0
+    }
+  },
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "model_snapshot": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+  "release": "SiliQwen-2.0",
+  "safetensors_bytes": 3087467144,
+  "safetensors_header_sha256": "eac4d0168b061b8290204e7b5fffebb8a9fc122137656d41bb60d24b95706948",
+  "schema": "aletheia.siliqwen_v2_prereg.v1",
+  "splits": {
+    "countdown_cal": {
+      "max_seq_len": 128,
+      "num_seqs": 64,
+      "seed": 194001
+    },
+    "countdown_eval": {
+      "max_seq_len": 128,
+      "num_seqs": 64,
+      "seed": 194002
+    },
+    "equal_seq_counts": true,
+    "explicit_bos_token_id": 151643,
+    "gsm8k_cal": {
+      "max_seq_len": 256,
+      "num_seqs": 64,
+      "sha256": "ea82612ea9582142387730c793eb67d3b12849002bc0b7fa6f8efafa7351419d",
+      "source_split": "train"
+    },
+    "gsm8k_eval": {
+      "max_seq_len": 256,
+      "num_seqs": 64,
+      "sha256": "ee7b8da9e381df27b9e3f7758a159ab2bdaa4dbaa910546cbbc47e0cb44e4f59",
+      "source_split": "test"
+    },
+    "strict_disjoint": true,
+    "uniform_token_weighted_nll": true,
+    "wt2_cal": {
+      "num_seqs": 48,
+      "seq_len": 256,
+      "sha256": "204929b7ff9d6184953f867dedb860e40aa69c078fc1e54b3baaa8fb28511c4c",
+      "source_split": "validation"
+    },
+    "wt2_eval": {
+      "num_seqs": 48,
+      "seq_len": 256,
+      "sha256": "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91",
+      "source_split": "test"
+    }
+  },
+  "title": "SiliQwen 2.0: Qwen2.5-1.5B-Instruct with U-1 (Sloane Had.16.3 + Zero-Perm ActGram-EF) + L0/L27 MXFP8 + Hamming(72,64) SECDED + sm_86 CUDA Graph"
+}

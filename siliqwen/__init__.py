@@ -1,4 +1,4 @@
-"""SiliQwen 1.0: SiliQuant A_16-BlockH4 + G1..G4 + MXFP8 + L0..9 Hoist + FT_PIWL + SpecDec + SiliLoop."""
+"""SiliQwen 2.0: Sloane Had.16.3 + Zero-Perm ActGram-EF, MXFP8 cliff protection, Hamming(72,64) SECDED, IRIS, & SiliQwen 1.0 stack."""
 
 from __future__ import annotations
 
@@ -37,8 +37,22 @@ from .sililoop import (
     sililoop_param_budget,
 )
 from .specdec import fp16_vs_bf16_ulp_at_magnitude, simulate_fail_fast_speculative_py
+from .v2_u1 import (
+    block_h4_matrix_q,
+    evaluate_v2_verdict,
+    had163_matrix_q,
+    iris_accum_word_py,
+    iris_finalize_fmix32_py,
+    iris_fmix32_py,
+    render_v2_report,
+    secded72_decode_heal_u64,
+    secded72_encode_u64,
+    verify_bos_sequences,
+    verify_orthogonal_q,
+)
+from .verify_v2 import SiliQwen2VerifyPreloadError, validate_slqw_header_and_metadata, verify_release_bundle_pre_load
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 __all__ = [
     "__version__",
@@ -74,6 +88,20 @@ __all__ = [
     "g3_noise_amplification",
     "sililoop_param_budget",
     "check_loop_contraction_py",
+    "had163_matrix_q",
+    "block_h4_matrix_q",
+    "verify_orthogonal_q",
+    "secded72_encode_u64",
+    "secded72_decode_heal_u64",
+    "iris_fmix32_py",
+    "iris_accum_word_py",
+    "iris_finalize_fmix32_py",
+    "verify_bos_sequences",
+    "evaluate_v2_verdict",
+    "render_v2_report",
+    "SiliQwen2VerifyPreloadError",
+    "validate_slqw_header_and_metadata",
+    "verify_release_bundle_pre_load",
     "SiliquantConfig",
     "SiliquantForCausalLM",
     "SiliquantLinear",
