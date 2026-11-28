@@ -40,15 +40,15 @@ All V2 empirical benchmarks ran on an `NVIDIA GeForce RTX 3080 Laptop GPU (8,192
 | `U-1` (`Had.16.3 + ActGram-EF`, `4.500 bpw`) | **`44.055 dB`** | `2.8532` | `1.3287` | `2.5191` | `+4.893 dB` (`p = 0.00025`) |
 | **`SiliQwen 2.0` (`U-1 + L0/L27 MXFP8`)** | **`44.055 dB`** (`L1..26`) | **`2.8495`** | **`1.3276`** | **`2.5043`** | `912,714,688 B` (`96.1%` GSM8K loss erased) |
 
-### NVML Power & Energy (`100 Hz` `libnvidia-ml.so.1`)
+### Throughput & NVML Window (`100 Hz` `libnvidia-ml.so.1`)
 
-| Workload / Regime | Graph Throughput | NVML Window (`tok/s`) | Avg Power (`W`) | Energy / Token (`J/tok`) | Efficiency (`tok/J`) | Run Energy (`Wh/run`) | Peak Temp (`°C`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `SiliQwen 1.0` `B=1` CUDA Graph | `79.84 tok/s` | `79.84` | `78.00` | `0.97827` | `1.022` | `0.10435` | `68 °C` |
-| **`SiliQwen 2.0` `B=1` (`t=128`, `rot=1`)** | **`203.89 tok/s`** | `201.29` | **`71.46`** | **`0.3550`** | **`2.817`** | `0.030175` | `66 °C` |
-| **`SiliQwen 2.0` `B=16` (`t=128`, `rot=1`)** | **`1,430.17 tok/s`** | `1,420.85` | **`79.93`** | **`0.0563`** | **`17.775`** | `0.033755` | `68 °C` |
+| Workload / Regime | Graph Throughput | NVML Window (`tok/s`) | Peak Temp (`°C`) |
+| :--- | :---: | :---: | :---: |
+| `SiliQwen 1.0` `B=1` CUDA Graph | `79.84 tok/s` | `79.84` | `68 °C` |
+| **`SiliQwen 2.0` `B=1` (`t=128`, `rot=1`)** | **`203.89 tok/s`** | `201.29` | `66 °C` |
+| **`SiliQwen 2.0` `B=16` (`t=128`, `rot=1`)** | **`1,430.17 tok/s`** | `1,420.85` | `68 °C` |
 
-> Energy readings are not guaranteed to be consistent due to uncontrollable variables (thermal state, ambient temperature, fan curve, and dynamic power limits).
+> Throughput and latency are uncontrolled laptop measurements (thermal state, ambient temperature, fan curve, and dynamic power limits vary). Laptop power, energy, and efficiency readings are not published here; they are withheld until a controlled rerun.
 
 ### Honest Scope Limits
 

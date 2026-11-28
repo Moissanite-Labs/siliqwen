@@ -48,12 +48,12 @@ EXPECTED_PINNED_SHA256 = {
     "Makefile": "309175962588fc24739eccfec88c0d9b9ed5a2bc79aee9e3243743eef072c0fa",
     "docs/PREREG_V2.json": "e6646616f2d8865d4085cc2abadbf81f6f57b858c2ac1f11ee6048ba00a1027f",
     "docs/V2_VERDICT.json": "85d6245531f38d533e52b10927a2397ddd7d839fa8074bf7d44f6f1afd56ce82",
-    "docs/V2_REPORT.md": "70947cf284293f8e413b68e5b99344d68bcbcbba655655403f5fda9eb64bcdbb",
+    "docs/V2_REPORT.md": "098319a4864b91839c7adbe7edd4c367bb6befa5fbfc5b736c5e990930f717ca",
     "kernels/siliqwen2_arena.hpp": "11d770cac3f1965941d374a44b4568cff6b00f423044c76f07eca255d2061371",
     "kernels/siliqwen2_kernels_sm86.cu": "5bb99109d036cf63358bd7c06a230cd0c319135ed91b165ed291797a2ab8bf68",
     "kernels/siliqwen2_bench_sm86.cu": "7697b0b361c42120ac1190e9d8230f804783f1acfb39162fda35d6699b8ad016",
     "siliqwen/verify_v2.py": "655c2139d46172859416b76f1cdf72a8dfedbda4720992ca004c9c3d890aaaf2",
-    "siliqwen/v2_u1.py": "1a487d5f68e6a77b1982ca61f768dd4df9c58a25e9a691a422c860a500fecbec",
+    "siliqwen/v2_u1.py": "4ba2136361c4b655e3307bad748b29c5551e96e300fdc757e58eb5bfd9f1c87e",
 }
 
 
