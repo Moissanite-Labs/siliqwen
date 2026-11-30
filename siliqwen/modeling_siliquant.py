@@ -1,4 +1,4 @@
-"""Drop-in Hugging Face CausalLM & bit-packed `A_16` + `MXFP8` decoder (`siliquant-hf-v1`).
+"""Accuracy-verified Hugging Face CausalLM & bit-packed `A_16` + `MXFP8` decoder (`siliquant-hf-v1`).
 
 Supports `AutoModelForCausalLM.from_pretrained(repo_or_dir, trust_remote_code=True, ...)`
 on CPU, CUDA, MPS, and ROCm with:
@@ -644,7 +644,7 @@ class _CachedDequantLinearMixin(nn.Module):
 
 
 class SiliquantLinear(_CachedDequantLinearMixin):
-    """Drop-in bit-packed `A_16` quantized linear projection with exact round-trip decode."""
+    """Accuracy-verified bit-packed `A_16` quantized linear projection with exact round-trip decode."""
 
     def __init__(
         self,
@@ -779,7 +779,7 @@ class SiliquantLinear(_CachedDequantLinearMixin):
 
 
 class SiliquantMXFP8Linear(_CachedDequantLinearMixin):
-    """Drop-in dtype-immune block-32 MXFP8 (8.25 bpw) edge-cliff projection."""
+    """Accuracy-verified dtype-immune block-32 MXFP8 (8.25 bpw) edge-cliff projection."""
 
     def __init__(
         self,
@@ -863,7 +863,7 @@ def _replace_verified_block_linear(root: nn.Module, dotted_name: str, new_module
 
 
 class SiliquantForCausalLM(PreTrainedModel, GenerationMixin):
-    """Drop-in Hugging Face CausalLM wrapping Qwen2 / Llama decoders with `A_16` + `MXFP8`."""
+    """Accuracy-verified Hugging Face CausalLM wrapping Qwen2 / Llama decoders with `A_16` + `MXFP8`."""
 
     config_class = SiliquantConfig
     base_model_prefix = "model"

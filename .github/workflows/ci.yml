@@ -113,5 +113,12 @@ jobs:
           cmp -s /tmp/r4_v2_b.out /tmp/r4_v2_ob.out
           cmp -s /tmp/r4_v2_b.out /tmp/r4_v2_werr.out
           cat /tmp/r4_v2_b.out
-          rm -f /tmp/r4_v1_b.out /tmp/r4_v1_ob.out /tmp/r4_v1_werr.out /tmp/r4_v2_b.out /tmp/r4_v2_ob.out /tmp/r4_v2_werr.out
+
+          CUDA_VISIBLE_DEVICES="" python3 -I -B tests/test_siliqwen_v3_cpu.py > /tmp/r4_v3_b.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -O -B tests/test_siliqwen_v3_cpu.py > /tmp/r4_v3_ob.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -B -W error tests/test_siliqwen_v3_cpu.py > /tmp/r4_v3_werr.out
+          cmp -s /tmp/r4_v3_b.out /tmp/r4_v3_ob.out
+          cmp -s /tmp/r4_v3_b.out /tmp/r4_v3_werr.out
+          cat /tmp/r4_v3_b.out
+          rm -f /tmp/r4_v1_b.out /tmp/r4_v1_ob.out /tmp/r4_v1_werr.out /tmp/r4_v2_b.out /tmp/r4_v2_ob.out /tmp/r4_v2_werr.out /tmp/r4_v3_b.out /tmp/r4_v3_ob.out /tmp/r4_v3_werr.out
           echo "R4_3X_ISOLATED_PARITY_PASS=1"

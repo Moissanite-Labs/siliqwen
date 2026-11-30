@@ -19,14 +19,19 @@ V2_KERNEL_OBJ   := $(BUILD_DIR)/siliqwen2_kernels_sm86.o
 V2_KERNEL_SO    := $(BUILD_DIR)/libsiliqwen2_kernels.so
 V2_CPU_TEST_BIN := $(BUILD_DIR)/siliqwen2_cpu_test
 
-.PHONY: all cpu test-cpu check-avx512 cuda check-zero-spill v2-cpu v2-bench-build v2-kernel-obj v2-kernel-so v2-test-cpu audit-sass v2-audit-sass clean
+V3_BENCH_BIN    := $(BUILD_DIR)/siliqwen3_bench_sm86
+V3_KERNEL_OBJ   := $(BUILD_DIR)/siliqwen3_kernels_sm86.o
+V3_KERNEL_SO    := $(BUILD_DIR)/libsiliqwen3_kernels.so
+V3_CPU_TEST_BIN := $(BUILD_DIR)/siliqwen3_cpu_test
 
-all: cpu v2-cpu
+.PHONY: all cpu test-cpu check-avx512 cuda check-zero-spill v2-cpu v2-bench-build v2-kernel-obj v2-kernel-so v2-test-cpu audit-sass v2-audit-sass v3-cpu v3-bench-build v3-kernel-obj v3-kernel-so v3-test-cpu v3-audit-sass clean
+
+all: cpu v2-cpu v3-cpu
 
 $(BUILD_DIR):
 	@mkdir -p "$(BUILD_DIR)"
 
-cpu: $(BUILD_DIR) $(BUILD_DIR)/avx512_a16_blockh4 $(BUILD_DIR)/canonical_reduce_cpp20_test v2-cpu
+cpu: $(BUILD_DIR) $(BUILD_DIR)/avx512_a16_blockh4 $(BUILD_DIR)/canonical_reduce_cpp20_test v2-cpu v3-cpu
 
 $(BUILD_DIR)/avx512_a16_blockh4: kernels/avx512_a16_blockh4.c | $(BUILD_DIR)
 	CUDA_VISIBLE_DEVICES="" $(CC) $(CFLAGS_PORTABLE) $< -lm -o $@
@@ -41,10 +46,14 @@ $(BUILD_DIR)/canonical_reduce_cpp20_test: kernels/canonical_hoist_sm86.cuh | $(B
 v2-cpu: $(BUILD_DIR) kernels/siliqwen2_arena.hpp
 	printf '#include "siliqwen2_arena.hpp"\nint main() { return 0; }\n' | CUDA_VISIBLE_DEVICES="" $(CXX) $(CXXFLAGS_CPP20) -I. -Ikernels -x c++ - -lm -ldl -lpthread -o $(V2_CPU_TEST_BIN)
 
+v3-cpu: $(BUILD_DIR) kernels/siliqwen3_arena.hpp
+	printf '#include "siliqwen3_arena.hpp"\nint main() { return siliqwen3::run_arena_cpu_selftest(); }\n' | CUDA_VISIBLE_DEVICES="" $(CXX) $(CXXFLAGS_CPP20) -I. -Ikernels -x c++ - -lm -ldl -lpthread -o $(V3_CPU_TEST_BIN)
+
 test-cpu: cpu
 	CUDA_VISIBLE_DEVICES="" "$(BUILD_DIR)/avx512_a16_blockh4"
 	CUDA_VISIBLE_DEVICES="" "$(BUILD_DIR)/canonical_reduce_cpp20_test"
 	CUDA_VISIBLE_DEVICES="" "$(V2_CPU_TEST_BIN)"
+	CUDA_VISIBLE_DEVICES="" "$(V3_CPU_TEST_BIN)"
 
 v2-bench-build: $(BUILD_DIR) kernels/siliqwen2_arena.hpp kernels/siliqwen2_kernels_sm86.cu kernels/siliqwen2_bench_sm86.cu
 	CUDA_VISIBLE_DEVICES="" $(NVCC) $(CUDA_FLAGS) -I. -Ikernels kernels/siliqwen2_bench_sm86.cu -o $(V2_BENCH_BIN) 2>&1 | tee "$(BUILD_DIR)/v2_ptxas_bench.log"
@@ -111,6 +120,53 @@ audit-sass: v2-bench-build v2-kernel-obj v2-kernel-so
 
 v2-audit-sass: audit-sass
 
+v3-bench-build: $(BUILD_DIR) kernels/siliqwen3_arena.hpp kernels/siliqwen3_kernels_sm86.cu kernels/siliqwen3_bench_sm86.cu
+	CUDA_VISIBLE_DEVICES="" $(NVCC) $(CUDA_FLAGS) -I. -Ikernels kernels/siliqwen3_bench_sm86.cu -o $(V3_BENCH_BIN) 2>&1 | tee "$(BUILD_DIR)/v3_ptxas_bench.log"
+
+v3-kernel-obj: $(BUILD_DIR) kernels/siliqwen3_arena.hpp kernels/siliqwen3_kernels_sm86.cu
+	CUDA_VISIBLE_DEVICES="" $(NVCC) $(OBJ_NVCCFLAGS) -I. -Ikernels kernels/siliqwen3_kernels_sm86.cu -o $(V3_KERNEL_OBJ) 2>&1 | tee "$(BUILD_DIR)/v3_ptxas_obj.log"
+
+v3-kernel-so: $(BUILD_DIR) kernels/siliqwen3_arena.hpp kernels/siliqwen3_kernels_sm86.cu
+	CUDA_VISIBLE_DEVICES="" $(NVCC) $(SO_NVCCFLAGS) -I. -Ikernels kernels/siliqwen3_kernels_sm86.cu -o $(V3_KERNEL_SO) 2>&1 | tee "$(BUILD_DIR)/v3_ptxas_so.log"
+
+v3-test-cpu: v3-cpu v3-bench-build
+	CUDA_VISIBLE_DEVICES="" timeout -k 5 60 "$(V3_CPU_TEST_BIN)"
+	CUDA_VISIBLE_DEVICES="" timeout -k 5 60 "$(V3_BENCH_BIN)" --cpu-selftest
+
+v3-audit-sass: v3-bench-build v3-kernel-obj v3-kernel-so
+	@echo "=== Checking V3 sm_86 <=48 regs, 0 B stack, 0 B spill, 0 LDL/STL across bench, .o, AND .so ==="
+	@cuobjdump --dump-sass "$(V3_BENCH_BIN)" > "$(BUILD_DIR)/v3_bench.sass"
+	@cuobjdump -res-usage "$(V3_BENCH_BIN)" > "$(BUILD_DIR)/v3_bench_res.txt"
+	@cuobjdump --dump-sass "$(V3_KERNEL_OBJ)" > "$(BUILD_DIR)/v3_obj.sass"
+	@cuobjdump -res-usage "$(V3_KERNEL_OBJ)" > "$(BUILD_DIR)/v3_obj_res.txt"
+	@cuobjdump --dump-sass "$(V3_KERNEL_SO)" > "$(BUILD_DIR)/v3_so.sass"
+	@cuobjdump -res-usage "$(V3_KERNEL_SO)" > "$(BUILD_DIR)/v3_so_res.txt"
+	@printf '%s\n' \
+	  'import pathlib, re, sys' \
+	  'targets = [' \
+	  '  ("bench", "$(BUILD_DIR)/v3_ptxas_bench.log", "$(BUILD_DIR)/v3_bench_res.txt", "$(BUILD_DIR)/v3_bench.sass"),' \
+	  '  ("obj",   "$(BUILD_DIR)/v3_ptxas_obj.log",   "$(BUILD_DIR)/v3_obj_res.txt",   "$(BUILD_DIR)/v3_obj.sass"),' \
+	  '  ("so",    "$(BUILD_DIR)/v3_ptxas_so.log",    "$(BUILD_DIR)/v3_so_res.txt",    "$(BUILD_DIR)/v3_so.sass"),' \
+	  ']' \
+	  'ok = True' \
+	  'for label, ptx_p, res_p, sa_p in targets:' \
+	  '    ptx = pathlib.Path(ptx_p).read_text(encoding="utf-8")' \
+	  '    p_regs = [int(m.group(1)) for m in re.finditer(r"Used\s+(\d+)\s+registers", ptx)]' \
+	  '    p_st = [m for m in re.finditer(r"(\d+)\s+bytes stack frame,\s*(\d+)\s+bytes spill stores,\s*(\d+)\s+bytes spill loads", ptx)]' \
+	  '    res = pathlib.Path(res_p).read_text(encoding="utf-8")' \
+	  '    r_regs = [int(m.group(1)) for m in re.finditer(r"REG:(\d+)", res)]' \
+	  '    r_st = [int(m.group(1)) for m in re.finditer(r"STACK:(\d+)", res)]' \
+	  '    r_loc = [int(m.group(1)) for m in re.finditer(r"LOCAL:(\d+)", res)]' \
+	  '    sass = pathlib.Path(sa_p).read_text(encoding="utf-8")' \
+	  '    ldl = len(re.findall(r"\b(?:LDL|STL)(?:\.[A-Z0-9]+)?\b", sass))' \
+	  '    ptx_ok = bool(p_regs) and len(p_st) == len(p_regs) and max(p_regs, default=999) <= 48 and all(int(m.group(i)) == 0 for m in p_st for i in (1, 2, 3))' \
+	  '    res_ok = bool(r_regs) and len(r_st) == len(r_regs) and len(r_loc) == len(r_regs) and max(r_regs, default=999) <= 48 and max(r_st, default=-1) == 0 and max(r_loc, default=-1) == 0' \
+	  '    t_ok = ptx_ok and res_ok and ldl == 0' \
+	  '    print(f"{label}: kernels={len(r_regs)} ptx_max_reg={max(p_regs, default=-1)} cuobj_max_reg={max(r_regs, default=-1)} max_stack={max(r_st, default=-1)} max_local={max(r_loc, default=-1)} ldl_stl={ldl} ok={t_ok}")' \
+	  '    ok = ok and t_ok' \
+	  'sys.exit(0 if ok else 1)' | python3 -I -B -
+	@echo "V3_ZERO_SPILL_SASS_AUDIT_PASS=1"
+
 clean:
 	@test -n "$(BUILD_DIR)"
 	rm -f \
@@ -132,5 +188,18 @@ clean:
 	  "$(BUILD_DIR)/v2_so.sass" \
 	  "$(BUILD_DIR)/v2_bench_res.txt" \
 	  "$(BUILD_DIR)/v2_obj_res.txt" \
-	  "$(BUILD_DIR)/v2_so_res.txt"
+	  "$(BUILD_DIR)/v2_so_res.txt" \
+	  "$(BUILD_DIR)/siliqwen3_bench_sm86" \
+	  "$(BUILD_DIR)/siliqwen3_kernels_sm86.o" \
+	  "$(BUILD_DIR)/libsiliqwen3_kernels.so" \
+	  "$(BUILD_DIR)/siliqwen3_cpu_test" \
+	  "$(BUILD_DIR)/v3_ptxas_bench.log" \
+	  "$(BUILD_DIR)/v3_ptxas_obj.log" \
+	  "$(BUILD_DIR)/v3_ptxas_so.log" \
+	  "$(BUILD_DIR)/v3_bench.sass" \
+	  "$(BUILD_DIR)/v3_obj.sass" \
+	  "$(BUILD_DIR)/v3_so.sass" \
+	  "$(BUILD_DIR)/v3_bench_res.txt" \
+	  "$(BUILD_DIR)/v3_obj_res.txt" \
+	  "$(BUILD_DIR)/v3_so_res.txt"
 	@if [ -d "$(BUILD_DIR)" ]; then rmdir --ignore-fail-on-non-empty "$(BUILD_DIR)"; fi
