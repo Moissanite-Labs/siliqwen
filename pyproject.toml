@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "siliqwen"
-version = "2.0.0"
-description = "SiliQwen 2.0: Bare-metal 49-kernel zero-spill sm_86 CUDA Graph engine with Sloane Had.16.3 + Zero-Perm ActGram-EF (U-1), L0/L27 MXFP8 cliff protection, Hamming(72,64) SECDED + DED rollback, and Murmur3-fmix32 IRIS."
+version = "3.0.0"
+description = "SiliQwen 3.0: 0-bpw Linear-RoPE k_bias + H_8 x Had.16.3 KV cache, 62-kernel zero-spill sm_86 engine, U-1 + MXFP8 weights, SECDED, and IRIS."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
@@ -47,11 +47,12 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/Moissanite-Labs/siliqwen"
 Repository = "https://github.com/Moissanite-Labs/siliqwen"
-Model = "https://huggingface.co/ahrazzle/SiliQwen-2.0"
+Model = "https://huggingface.co/ahrazzle/SiliQwen-3.0"
 
 [project.scripts]
 siliqwen-dequant = "siliqwen.dequant:main"
 siliqwen2-verify = "siliqwen.verify_v2:main"
+siliqwen3-verify = "siliqwen.v3_kv:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

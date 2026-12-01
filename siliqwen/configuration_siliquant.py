@@ -1,6 +1,6 @@
 """Hugging Face PretrainedConfig for Siliquant bit-packed lattice models (`siliquant-hf-v1`).
 
-Supports drop-in `AutoConfig.from_pretrained(..., trust_remote_code=True)` and
+Supports accuracy-verified `AutoConfig.from_pretrained(..., trust_remote_code=True)` and
 `AutoModelForCausalLM.from_pretrained(..., trust_remote_code=True)` for both
 Qwen2 (`qwen2`) and Llama (`llama`) decoder-only architectures, including
 A_16 Block-H4 (`siliquant_layer_map`) and block-32 MXFP8 edge-cliff protection

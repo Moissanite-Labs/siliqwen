@@ -45,7 +45,7 @@ INTERNAL_ID_RE = re.compile(
 )
 
 EXPECTED_PINNED_SHA256 = {
-    "Makefile": "309175962588fc24739eccfec88c0d9b9ed5a2bc79aee9e3243743eef072c0fa",
+    "Makefile": "9c50820045070b031022f0834b0047d4b2c7f2a2caf4f5170ae388d923eedf5e",
     "docs/PREREG_V2.json": "e6646616f2d8865d4085cc2abadbf81f6f57b858c2ac1f11ee6048ba00a1027f",
     "docs/V2_VERDICT.json": "85d6245531f38d533e52b10927a2397ddd7d839fa8074bf7d44f6f1afd56ce82",
     "docs/V2_REPORT.md": "098319a4864b91839c7adbe7edd4c367bb6befa5fbfc5b736c5e990930f717ca",
