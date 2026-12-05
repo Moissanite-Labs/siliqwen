@@ -123,6 +123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         kv_cache_mode=args.kv_cache_mode,
     )
     load_s = round(time.perf_counter() - t_l0, 3)
+    eng_vram_experts_loaded = int(eng.vram_experts)  # post-clamp value actually loaded
 
     torch.cuda.synchronize(dev)
     free_b_load, total_b_load = torch.cuda.mem_get_info(dev)
@@ -233,7 +234,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "archive_sha256": str(vinfo["archive_sha256"]),
             "gpu_payload_gib": round(vinfo["gpu_payload_bytes"] / float(GIB), 4),
             "cpu_payload_gib": round(vinfo["cpu_payload_bytes"] / float(GIB), 4),
-            "vram_experts_loaded": int(args.vram_experts if args.vram_experts is not None else vinfo["header"]["routed_vram_experts"]),
+            "vram_experts_loaded": eng_vram_experts_loaded,
             "lora_attached": bool(lora_path.is_file()),
             "kv_cache_mode": str(args.kv_cache_mode),
         },

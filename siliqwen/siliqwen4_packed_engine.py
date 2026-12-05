@@ -1219,27 +1219,36 @@ class SiliQwen4PackedEngine:
                     if all_blk_u8 is not None
                     else None
                 )
-                max_n_blk = t_len // comp_ratio
-                if max_n_blk > block_topk and blk_k_all is not None:
-                    g_starts_all = torch.arange(0, max_n_blk * comp_ratio, comp_ratio, dtype=torch.float32, device=self.device)
-                    blk_cos_all, blk_sin_all = self._compute_rope_cos_sin(g_starts_all, 1)
-                else:
-                    blk_cos_all, blk_sin_all = None, None
                 attn_out = torch.empty((bsz, nq, slen, hd), dtype=self.compute_dtype, device=self.device)
                 for bi in range(bsz):
                     for qi in range(slen):
                         vis_len = past_len + qi + 1
                         n_blk = vis_len // comp_ratio
-                        if n_blk > block_topk and blk_k_all is not None and blk_cos_all is not None:
-                            blk_k = qwen4_rms_norm(blk_k_all[bi, :n_blk], k_ln_w, eps=self.cfg.rms_norm_eps)
-                            blk_k = qwen4_apply_rope(
-                                blk_k.unsqueeze(0).unsqueeze(0),
-                                blk_cos_all[:, :n_blk],
-                                blk_sin_all[:, :n_blk],
-                                unsqueeze_dim=1,
-                            ).squeeze(0).squeeze(0)
-                            sc = torch.matmul(iq[bi, qi].float(), blk_k.float().t()).t()
-                            sc = torch.relu(sc).sum(dim=-1) / math.sqrt(float(self.cfg.indexer_head_dim))
+                        if n_blk > block_topk and blk_k_all is not None:
+                            # Chunk block scoring (4096 blocks) so FP32 RMS-norm/RoPE
+                            # temporaries stay bounded at 128K instead of scaling
+                            # with all 32,768 indexer blocks (~64 MiB unchunked).
+                            sc_parts = []
+                            for b0 in range(0, n_blk, 4096):
+                                b1 = min(n_blk, b0 + 4096)
+                                g_starts = torch.arange(
+                                    b0 * comp_ratio, b1 * comp_ratio, comp_ratio,
+                                    dtype=torch.float32, device=self.device,
+                                )
+                                blk_cos, blk_sin = self._compute_rope_cos_sin(g_starts, 1)
+                                blk_k = qwen4_rms_norm(blk_k_all[bi, b0:b1], k_ln_w, eps=self.cfg.rms_norm_eps)
+                                blk_k = qwen4_apply_rope(
+                                    blk_k.unsqueeze(0).unsqueeze(0),
+                                    blk_cos,
+                                    blk_sin,
+                                    unsqueeze_dim=1,
+                                ).squeeze(0).squeeze(0)
+                                sc_c = torch.matmul(iq[bi, qi].float(), blk_k.float().t()).t()
+                                sc_parts.append(
+                                    torch.relu(sc_c).sum(dim=-1) / math.sqrt(float(self.cfg.indexer_head_dim))
+                                )
+                                del blk_k, blk_cos, blk_sin, sc_c, g_starts
+                            sc = torch.cat(sc_parts, dim=0) if len(sc_parts) > 1 else sc_parts[0]
                             top_b, _ = torch.sort(sc.topk(block_topk, dim=0).indices)
                             blk_offs = torch.arange(comp_ratio, device=self.device)
                             sel_idx = (top_b[:, None] * comp_ratio + blk_offs[None, :]).reshape(-1)
@@ -1303,34 +1312,40 @@ class SiliQwen4PackedEngine:
                 block_topk = token_budget // comp_ratio
                 sel_mask = torch.zeros((bsz, 1, slen, t_len), dtype=torch.bool, device=self.device)
                 k_ln_w = self.gpu_dense_small[f"{pfx}.indexer.k_layernorm.weight"]
-                max_n_blk = t_len // comp_ratio
-                if max_n_blk > 0:
-                    g_starts_all = torch.arange(0, max_n_blk * comp_ratio, comp_ratio, dtype=torch.float32, device=self.device)
-                    blk_cos_all, blk_sin_all = self._compute_rope_cos_sin(g_starts_all, 1)
-                else:
-                    blk_cos_all, blk_sin_all = None, None
                 for bi in range(bsz):
                     for qi in range(slen):
                         vis_len = past_len + qi + 1
                         n_blk = vis_len // comp_ratio
-                        if n_blk > 0 and blk_cos_all is not None:
-                            blk_k = all_ik[bi, : n_blk * comp_ratio].view(n_blk, comp_ratio, self.cfg.indexer_head_dim).float().mean(dim=1).to(self.compute_dtype)
-                            blk_k = qwen4_rms_norm(blk_k, k_ln_w, eps=self.cfg.rms_norm_eps)
-                            blk_k = qwen4_apply_rope(
-                                blk_k.unsqueeze(0).unsqueeze(0),
-                                blk_cos_all[:, :n_blk],
-                                blk_sin_all[:, :n_blk],
-                                unsqueeze_dim=1,
-                            ).squeeze(0).squeeze(0)
-                            sc = torch.matmul(iq[bi, qi].float(), blk_k.float().t()).t()
-                            sc = torch.relu(sc).sum(dim=-1) / math.sqrt(float(self.cfg.indexer_head_dim))
+                        if n_blk > 0:
+                            # Chunked block scoring, as in the packed path above:
+                            # FP32 temporaries stay bounded at long context.
+                            sc_parts = []
+                            for b0 in range(0, n_blk, 4096):
+                                b1 = min(n_blk, b0 + 4096)
+                                g_starts = torch.arange(
+                                    b0 * comp_ratio, b1 * comp_ratio, comp_ratio,
+                                    dtype=torch.float32, device=self.device,
+                                )
+                                blk_cos, blk_sin = self._compute_rope_cos_sin(g_starts, 1)
+                                blk_k = all_ik[bi, b0 * comp_ratio : b1 * comp_ratio].view(b1 - b0, comp_ratio, self.cfg.indexer_head_dim).float().mean(dim=1).to(self.compute_dtype)
+                                blk_k = qwen4_rms_norm(blk_k, k_ln_w, eps=self.cfg.rms_norm_eps)
+                                blk_k = qwen4_apply_rope(
+                                    blk_k.unsqueeze(0).unsqueeze(0),
+                                    blk_cos,
+                                    blk_sin,
+                                    unsqueeze_dim=1,
+                                ).squeeze(0).squeeze(0)
+                                sc_c = torch.matmul(iq[bi, qi].float(), blk_k.float().t()).t()
+                                sc_parts.append(
+                                    torch.relu(sc_c).sum(dim=-1) / math.sqrt(float(self.cfg.indexer_head_dim))
+                                )
+                                del blk_k, blk_cos, blk_sin, sc_c, g_starts
+                            sc = torch.cat(sc_parts, dim=0) if len(sc_parts) > 1 else sc_parts[0]
                             top_b = sc.topk(min(block_topk, n_blk), dim=0).indices
                             for tb in top_b.tolist():
                                 sel_mask[bi, 0, qi, tb * comp_ratio : (tb + 1) * comp_ratio] = True
                         if n_blk * comp_ratio < vis_len:
                             sel_mask[bi, 0, qi, n_blk * comp_ratio : vis_len] = True
-                if blk_cos_all is not None:
-                    del blk_cos_all, blk_sin_all
                 attn_mask = causal_ok[None, None, :, :] & sel_mask
             else:
                 attn_mask = causal_ok[None, None, :, :]
