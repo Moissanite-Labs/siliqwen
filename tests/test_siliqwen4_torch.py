@@ -41,6 +41,11 @@ class TestSiliQwen4TorchCPU(unittest.TestCase):
         self.assertTrue(b2["qsa_indexer_opt_check"]["tested"])
         self.assertTrue(b2["qsa_indexer_opt_check"]["det_0ulp_parity"])
         self.assertGreaterEqual(b2["qsa_indexer_opt_check"]["scan_cache_hits"], 1)
+        self.assertTrue(b2["qsa_indexer_opt_check"]["q5_block4_tested"])
+        self.assertGreaterEqual(b2["qsa_indexer_opt_check"]["q5_blocks_compressed"], 3)
+        self.assertTrue(b2["qsa_indexer_opt_check"]["q5_splitk_0ulp_exact"])
+        self.assertEqual(res["skus"]["b2_ple_opt"]["ple_layout"], "centroid_tokenpage")
+        self.assertEqual(res["skus"]["b2_ple_opt"]["ple_codec"], "d4_shift256_h64")
 
     def test_02_fail_closed_gate_eval_and_staging_receipt_rederivation(self) -> None:
         res = run_mock_torch_gate_eval()

@@ -117,6 +117,12 @@ __all__ = [
     "SiliQwen4Runtime",
     "NvmlEnergyMonitorV4",
     "PLEOptConfig",
+    "PLEOptHeaderV4",
+    "pack_slqw4_ple_descriptor",
+    "unpack_slqw4_ple_descriptor",
+    "compute_slqw4ple_and_q5_b2_pro_summary",
+    "decide_slqw4ple_mode",
+    "qsa_fix_a_hadamard_scores_torch",
 ]
 
 _LAZY_MODELING_EXPORTS = {
@@ -134,7 +140,13 @@ _LAZY_MODELING_EXPORTS = {
     "SiliLoopV4Config": (".siliqwen4_runtime", "SiliLoopV4Config"),
     "SiliQwen4Runtime": (".siliqwen4_runtime", "SiliQwen4Runtime"),
     "NvmlEnergyMonitorV4": (".siliqwen4_runtime", "NvmlEnergyMonitorV4"),
+    "qsa_fix_a_hadamard_scores_torch": (".siliqwen4_runtime", "qsa_fix_a_hadamard_scores_torch"),
     "PLEOptConfig": (".siliqwen4_quant_packer", "PLEOptConfig"),
+    "PLEOptHeaderV4": (".siliqwen4_ple_tokgroup", "PLEOptHeaderV4"),
+    "pack_slqw4_ple_descriptor": (".siliqwen4_ple_tokgroup", "pack_slqw4_ple_descriptor"),
+    "unpack_slqw4_ple_descriptor": (".siliqwen4_ple_tokgroup", "unpack_slqw4_ple_descriptor"),
+    "compute_slqw4ple_and_q5_b2_pro_summary": (".siliqwen4_ple_tokgroup", "compute_slqw4ple_and_q5_b2_pro_summary"),
+    "decide_slqw4ple_mode": (".siliqwen4_ple_tokgroup", "decide_slqw4ple_mode"),
 }
 
 

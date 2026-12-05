@@ -72,10 +72,18 @@ FLAG_SILILOOP_ATTACHED = 1 << 2
 FLAG_DETREDUCE_FIX_A = 1 << 3
 FLAG_PLE_TOKEN_MAJOR_ZIPF = 1 << 4
 FLAG_PLE_GL_WHITENED = 1 << 5
+FLAG_PLE_MXFP8_PROJ = 1 << 6
+FLAG_PLE_CENTROID_RESIDUAL = 1 << 7
+FLAG_QSA_Q5_BLOCK4_D4 = 1 << 8
 
 PLE_LAYOUT_SHARDED = "sharded"
 PLE_LAYOUT_TOKEN_MAJOR_ZIPF = "token_major_zipf"
-PLE_VALID_LAYOUTS: tuple[str, ...] = (PLE_LAYOUT_SHARDED, PLE_LAYOUT_TOKEN_MAJOR_ZIPF)
+PLE_LAYOUT_CENTROID_TOKENPAGE = "centroid_tokenpage"
+PLE_VALID_LAYOUTS: tuple[str, ...] = (
+    PLE_LAYOUT_SHARDED,
+    PLE_LAYOUT_TOKEN_MAJOR_ZIPF,
+    PLE_LAYOUT_CENTROID_TOKENPAGE,
+)
 
 # Codec identifiers
 CODEC_D4_4D4STAR_H64 = 1  # 1.5625 bpw (25 B / 128 el)
@@ -85,6 +93,7 @@ CODEC_MXFP8_G32 = 4       # 8.2500 bpw (33 B / 32 el)
 CODEC_FP32_RAW = 5        # 32.000 bpw (4 B / el)
 CODEC_INT64_RAW = 6       # 64.000 bpw (8 B / el)
 CODEC_E8_PLE_OFFLINE = 7  # 4.1250 bpw (33 B / 64 el, no online H64)
+CODEC_D4_SHIFT256_H64 = 8 # 2.1250 bpw (17 B / 64 el, shifted D4+(1/2)^4 256-pt ball)
 
 CODEC_NAME_TO_ID: dict[str, int] = {
     "d4_4d4star_h64": CODEC_D4_4D4STAR_H64,
@@ -94,6 +103,7 @@ CODEC_NAME_TO_ID: dict[str, int] = {
     "fp32_raw": CODEC_FP32_RAW,
     "int64_raw": CODEC_INT64_RAW,
     "e8_ple_offline": CODEC_E8_PLE_OFFLINE,
+    "d4_shift256_h64": CODEC_D4_SHIFT256_H64,
 }
 CODEC_ID_TO_NAME: dict[int, str] = {v: k for k, v in CODEC_NAME_TO_ID.items()}
 
@@ -105,6 +115,7 @@ CODEC_RATES_BPW: dict[int, Fraction] = {
     CODEC_FP32_RAW: Fraction(32, 1),          # 32.0000
     CODEC_INT64_RAW: Fraction(64, 1),         # 64.0000
     CODEC_E8_PLE_OFFLINE: Fraction(33, 8),    # 4.1250
+    CODEC_D4_SHIFT256_H64: Fraction(17, 8),   # 2.1250
 }
 
 RESIDENCY_GPU = "gpu"
@@ -750,11 +761,20 @@ def compute_qwen4_8gb_budget(
     explicit_shadow_gdn: bool = False,
     ple_codec_id: int = CODEC_E8_PLE_OFFLINE,
     ple_hot_gpu_rows_frac: Fraction = Fraction(0, 1),
+    ple_mxfp8_proj: bool = False,
+    ple_gpu_cache_bytes: int = 0,
+    ple_effective_bytes: int | None = None,
+    qsa_indexer_mode: str = "fp8_uncomp",
 ) -> dict[str, Any]:
-    """Exact pure-int/Fraction 8 GiB VRAM + 31 GiB RAM budget verification for B1, B2, and B2-Max."""
+    """Exact pure-int/Fraction 8 GiB VRAM + 31 GiB RAM budget verification for B1, B2, and B2-Max.
+
+    Supports baseline FP8 uncompressed QSA indexer (7,040 B/tok) as well as SLQW4PLE
+    (MXFP8 PLE proj + GPU hot cache + compressed Host PLE) and Q5 QSA Indexer
+    (85 B/tok Block-4 D4+H64 unlocking 128K in 8 GiB VRAM, or 165 B/tok E8+H64, or tiered Host-KV).
+    """
     require(sku in SKU_NAME_TO_ID, "BAD_SKU", f"unknown sku {sku!r}, expected one of {tuple(SKU_NAME_TO_ID)}")
     require(
-        ple_codec_id in (CODEC_E8_PLE_OFFLINE, CODEC_D4_4D4_H64, CODEC_D4_4D4STAR_H64),
+        ple_codec_id in (CODEC_E8_PLE_OFFLINE, CODEC_D4_4D4_H64, CODEC_D4_4D4STAR_H64, CODEC_D4_SHIFT256_H64),
         "BAD_PLE_CODEC",
         f"unsupported ple_codec_id={ple_codec_id}",
     )
@@ -762,6 +782,13 @@ def compute_qwen4_8gb_budget(
         isinstance(ple_hot_gpu_rows_frac, Fraction) and Fraction(0, 1) <= ple_hot_gpu_rows_frac <= Fraction(1, 1),
         "BAD_PLE_HOT_FRAC",
         "ple_hot_gpu_rows_frac must be Fraction in [0, 1]",
+    )
+    require_exact_int(ple_gpu_cache_bytes, "BAD_PLE_GPU_CACHE", "ple_gpu_cache_bytes")
+    require(ple_gpu_cache_bytes >= 0, "BAD_PLE_GPU_CACHE", "ple_gpu_cache_bytes must be >= 0")
+    require(
+        qsa_indexer_mode in ("fp8_uncomp", "q5_d4_h64", "q5_e8_h64", "q5_tiered_host_kv"),
+        "BAD_QSA_MODE",
+        f"unsupported qsa_indexer_mode={qsa_indexer_mode!r}",
     )
     gp = QWEN4_GROUP_PARAMS
     if sku == "B1":
@@ -793,9 +820,9 @@ def compute_qwen4_8gb_budget(
         + gp["hyper_connection_mat"]
         + gp["qsa_full_attn_mat"]
         + gp["moe_shared_expert_mat"]
-        + gp["ple_overhead_mat"]
+        + (0 if ple_mxfp8_proj else gp["ple_overhead_mat"])
     )
-    mxfp8_gpu_params = gp["moe_router"] + gp["qsa_indexer_mat"]
+    mxfp8_gpu_params = gp["moe_router"] + gp["qsa_indexer_mat"] + (gp["ple_overhead_mat"] if ple_mxfp8_proj else 0)
     fp32_gpu_params = (
         gp["gdn_linear_attn_small"]
         + gp["hyper_connection_norm"]
@@ -810,35 +837,57 @@ def compute_qwen4_8gb_budget(
         + quant_bytes_exact(fp32_gpu_params, fp32_bpw)
     )
 
-    ple_total_bytes = quant_bytes_exact(gp["ple_ngram_table"], ple_bpw)
-    ple_hot_gpu_bytes = _ceil_div(
-        ple_total_bytes * ple_hot_gpu_rows_frac.numerator,
-        ple_hot_gpu_rows_frac.denominator,
-    )
-    ple_cpu_bytes = ple_total_bytes - ple_hot_gpu_bytes
+    if ple_effective_bytes is not None:
+        require_exact_int(ple_effective_bytes, "BAD_PLE_EFF_BYTES", "ple_effective_bytes")
+        require(ple_effective_bytes >= 0, "BAD_PLE_EFF_BYTES", "ple_effective_bytes must be >= 0")
+        ple_total_bytes = ple_effective_bytes
+    else:
+        ple_total_bytes = quant_bytes_exact(gp["ple_ngram_table"], ple_bpw)
+
+    if ple_gpu_cache_bytes > 0:
+        ple_hot_gpu_bytes = ple_gpu_cache_bytes
+        ple_cpu_bytes = ple_total_bytes
+    else:
+        ple_hot_gpu_bytes = _ceil_div(
+            ple_total_bytes * ple_hot_gpu_rows_frac.numerator,
+            ple_hot_gpu_rows_frac.denominator,
+        )
+        ple_cpu_bytes = ple_total_bytes - ple_hot_gpu_bytes
     gpu_weights_bytes = routed_vram_bytes + dense_gpu_bytes + ple_hot_gpu_bytes
     embed_cpu_bytes = quant_bytes_exact(gp["embed_tokens"], mxfp8_bpw)
     cpu_weights_bytes = ple_cpu_bytes + embed_cpu_bytes + routed_cpu_bytes
 
+    if qsa_indexer_mode == "fp8_uncomp":
+        kv_idx_bpt = NVFP4_KV_FP8_IDX_BYTES_PER_TOK  # 5760 KV + 1280 Idx = 7040 B/tok
+        qsa_const_bytes = 0
+        qsa_idx_bpt = 1280
+    elif qsa_indexer_mode == "q5_d4_h64":
+        kv_idx_bpt = 5760 + 85                       # 5845 B/tok
+        qsa_const_bytes = 7680                       # 3-tok rolling tail across 10 layers
+        qsa_idx_bpt = 85
+    elif qsa_indexer_mode == "q5_e8_h64":
+        kv_idx_bpt = 5760 + 165                      # 5925 B/tok
+        qsa_const_bytes = 7680
+        qsa_idx_bpt = 165
+    else:  # q5_tiered_host_kv
+        kv_idx_bpt = 85
+        qsa_const_bytes = 7680 + 2051 * 5760         # rolling tail + 11.27 MiB hot KV staging
+        qsa_idx_bpt = 85
+
     loop_delta = compute_sililoop_vram_delta(
         sililoop_layers, explicit_shadow_gdn=explicit_shadow_gdn
     )
-    vram_32k_bytes = (
+    fixed_vram = (
         gpu_weights_bytes
         + CUDA_CTX_OVERHEAD_BYTES
         + STATIC_SCRATCH_BYTES
         + CONSTANT_RECURRENT_BYTES
-        + 32768 * NVFP4_KV_FP8_IDX_BYTES_PER_TOK
+        + qsa_const_bytes
         + loop_delta["total_vram_delta_bytes"]
     )
-    vram_64k_bytes = (
-        gpu_weights_bytes
-        + CUDA_CTX_OVERHEAD_BYTES
-        + STATIC_SCRATCH_BYTES
-        + CONSTANT_RECURRENT_BYTES
-        + 65536 * NVFP4_KV_FP8_IDX_BYTES_PER_TOK
-        + loop_delta["total_vram_delta_bytes"]
-    )
+    vram_32k_bytes = fixed_vram + 32768 * kv_idx_bpt
+    vram_64k_bytes = fixed_vram + 65536 * kv_idx_bpt
+    vram_128k_bytes = fixed_vram + 131072 * kv_idx_bpt
 
     return {
         "sku": sku,
@@ -847,8 +896,11 @@ def compute_qwen4_8gb_budget(
         "routed_bpw": frac_to_decimal_str(routed_bpw, 4),
         "ple_codec": CODEC_ID_TO_NAME[ple_codec_id],
         "ple_bpw": frac_to_decimal_str(ple_bpw, 4),
+        "ple_mxfp8_proj": bool(ple_mxfp8_proj),
         "ple_hot_gpu_bytes": ple_hot_gpu_bytes,
         "ple_cpu_bytes": ple_cpu_bytes,
+        "qsa_indexer_mode": qsa_indexer_mode,
+        "qsa_indexer_bytes_per_tok": qsa_idx_bpt,
         "routed_vram_experts": vram_experts,
         "routed_cpu_experts": cpu_experts,
         "gpu_weights_bytes": gpu_weights_bytes,
@@ -859,11 +911,15 @@ def compute_qwen4_8gb_budget(
         "vram_total_32k_gib": frac_to_decimal_str(Fraction(vram_32k_bytes, GIB), 4),
         "vram_total_64k_bytes": vram_64k_bytes,
         "vram_total_64k_gib": frac_to_decimal_str(Fraction(vram_64k_bytes, GIB), 4),
+        "vram_total_128k_bytes": vram_128k_bytes,
+        "vram_total_128k_gib": frac_to_decimal_str(Fraction(vram_128k_bytes, GIB), 4),
         "vram_free_32k_mib": frac_to_decimal_str(Fraction(8 * GIB - vram_32k_bytes, MIB), 2),
         "vram_free_64k_mib": frac_to_decimal_str(Fraction(8 * GIB - vram_64k_bytes, MIB), 2),
+        "vram_free_128k_mib": frac_to_decimal_str(Fraction(8 * GIB - vram_128k_bytes, MIB), 2),
         "fits_7p5gib_weights": gpu_weights_bytes <= int(Fraction(15, 2) * GIB),
         "fits_8gib_32k": vram_32k_bytes <= 8 * GIB,
         "fits_8gib_64k": vram_64k_bytes <= 8 * GIB,
+        "fits_8gib_128k": vram_128k_bytes <= 8 * GIB,
         "fits_31gib_ram_with_8gib_os": cpu_weights_bytes <= 23 * GIB,
         "sililoop_delta_bytes": loop_delta["total_vram_delta_bytes"],
         "sililoop_under_60mb": loop_delta["under_60mb"],
@@ -1659,6 +1715,45 @@ def pack_tensor_torch(
         sqnr = 120.0 if (sig <= 0.0 or err <= 1e-30) else 10.0 * math.log10(sig / err)
         return bytes(packed.numpy().tobytes()), dq.to(dtype=torch.float32), sqnr, max_rt
 
+    if codec_id == CODEC_D4_SHIFT256_H64:
+        require(n_el % 64 == 0, "D4_SHIFT256_NEL", f"numel {n_el} not multiple of 64")
+        rot = fwht_orth_torch(flat.reshape(-1, 64), 64)
+        n_grp = int(rot.shape[0])
+        cb_vals = (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5)
+        cb_pts = [
+            (a, b, c, d)
+            for a in cb_vals for b in cb_vals for c in cb_vals for d in cb_vals
+            if (int(round(a + b + c + d)) % 2 == 0) and (a * a + b * b + c * c + d * d <= 9.0 + 1e-9)
+        ]
+        require(len(cb_pts) == 256, "D4_SHIFT256_CB", f"expected 256, got {len(cb_pts)}")
+        cb = torch.tensor(cb_pts, dtype=torch.float64, device=dev)  # [256, 4]
+        cb_sq = (cb * cb).sum(dim=-1)  # [256]
+        rms = torch.sqrt((rot ** 2).mean(dim=-1)).clamp_min(1e-12)
+        best_mse = torch.full((n_grp,), float("inf"), dtype=torch.float64, device=dev)
+        best_sb = torch.ones((n_grp,), dtype=torch.uint8, device=dev)
+        best_codes = torch.zeros((n_grp, 16), dtype=torch.uint8, device=dev)
+        best_dec = torch.zeros_like(rot)
+
+        for mult in (0.65, 0.85, 1.10):
+            sb, sc = _quantize_pos_scales_to_fp8_torch(rms * mult)
+            y = (rot / sc.unsqueeze(-1)).reshape(-1, 4)  # [n_grp*16, 4]
+            dists = (y * y).sum(dim=-1, keepdim=True) - 2.0 * (y @ cb.t()) + cb_sq.unsqueeze(0)
+            codes = torch.argmin(dists, dim=-1).reshape(n_grp, 16).to(torch.uint8)
+            dec_rot = (cb[codes.to(torch.int64)] * sc.unsqueeze(-1).unsqueeze(-1)).reshape(n_grp, 64)
+            mse = ((rot - dec_rot) ** 2).sum(dim=-1)
+            better = mse < best_mse
+            best_mse = torch.where(better, mse, best_mse)
+            best_sb = torch.where(better, sb, best_sb)
+            best_codes = torch.where(better.unsqueeze(-1), codes, best_codes)
+            best_dec = torch.where(better.unsqueeze(-1), dec_rot, best_dec)
+
+        packed = torch.cat((best_sb.unsqueeze(-1), best_codes), dim=-1).to(device="cpu").contiguous()
+        dq = fwht_orth_torch(best_dec, 64).reshape(orig_shape)
+        sig = float((w64_orig ** 2).sum().item())
+        err = float(((w64_orig - dq) ** 2).sum().item())
+        sqnr = 120.0 if (sig <= 0.0 or err <= 1e-30) else 10.0 * math.log10(sig / err)
+        return bytes(packed.numpy().tobytes()), dq.to(dtype=torch.float32), sqnr, 0.0
+
     if codec_id in (CODEC_E8_H64, CODEC_E8_PLE_OFFLINE):
         require(n_el % 64 == 0, "E8_NEL", f"numel {n_el} not multiple of 64")
         apply_h64 = codec_id == CODEC_E8_H64
@@ -1830,6 +1925,21 @@ def unpack_tensor_torch(
         dec_rot = ((c_dec - shift) * sc.unsqueeze(-1).unsqueeze(-1)).reshape(n_grp, 64)
         return fwht_orth_torch(dec_rot, 64).reshape(shape_t).to(dtype=torch.float32)
 
+    if codec_id == CODEC_D4_SHIFT256_H64:
+        n_grp = n_el // 64
+        require(len(raw) == n_grp * 17, "D4_SHIFT256_UNPACK_LEN", f"{len(raw)} != {n_grp * 17}")
+        g = raw_u8.reshape(n_grp, 17)
+        sc = fp8_lut[g[:, 0].to(torch.int64)]
+        cb_vals = (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5)
+        cb_pts = [
+            (a, b, c, d)
+            for a in cb_vals for b in cb_vals for c in cb_vals for d in cb_vals
+            if (int(round(a + b + c + d)) % 2 == 0) and (a * a + b * b + c * c + d * d <= 9.0 + 1e-9)
+        ]
+        cb = torch.tensor(cb_pts, dtype=torch.float64, device=dev)
+        dec_rot = (cb[g[:, 1:].to(torch.int64)] * sc.unsqueeze(-1).unsqueeze(-1)).reshape(n_grp, 64)
+        return fwht_orth_torch(dec_rot, 64).reshape(shape_t).to(dtype=torch.float32)
+
     if codec_id in (CODEC_E8_H64, CODEC_E8_PLE_OFFLINE):
         n_grp = n_el // 64
         require(len(raw) == n_grp * 33, "E8_UNPACK_LEN", f"{len(raw)} != {n_grp * 33}")
@@ -1862,8 +1972,8 @@ def expected_packed_bytes(shape: Sequence[int], codec_id: int) -> int:
     if codec_id == CODEC_D4_4D4STAR_H64:
         require(n_el % 128 == 0, "BAD_SHAPE_DIV", f"D4/4D4* requires numel%128==0, got {n_el}")
         return (n_el // 128) * 25
-    if codec_id == CODEC_D4_4D4_H64:
-        require(n_el % 64 == 0, "BAD_SHAPE_DIV", f"D4/4D4 requires numel%64==0, got {n_el}")
+    if codec_id in (CODEC_D4_4D4_H64, CODEC_D4_SHIFT256_H64):
+        require(n_el % 64 == 0, "BAD_SHAPE_DIV", f"D4 requires numel%64==0, got {n_el}")
         return (n_el // 64) * 17
     if codec_id in (CODEC_E8_H64, CODEC_E8_PLE_OFFLINE):
         require(n_el % 64 == 0, "BAD_SHAPE_DIV", f"E8 requires numel%64==0, got {n_el}")

@@ -50,6 +50,7 @@ from .siliqwen4_codecs import (
     SiliQwen4Error,
     canonical_json_bytes,
     compute_qwen4_8gb_budget,
+    fwht_orth_torch,
     open_regular_fd_safe,
     pack_tensor_torch,
     require,
@@ -59,6 +60,7 @@ from .siliqwen4_codecs import (
     unpack_tensor_torch,
     verify_slqw4_archive,
 )
+from .siliqwen4_ple_tokgroup import PLEOptHeaderV4
 
 GOLDEN_RATIO_CONJ = (math.sqrt(5.0) - 1.0) / 2.0
 INT64_SAFE_CAP = 1 << 62
@@ -878,12 +880,27 @@ class Qwen4ArchConfig:
 
 @dataclasses.dataclass(frozen=True)
 class QSAIndexerConfig:
-    """Modular pluggable QSA MQA indexer upgrade config (D4+H64 keys, Fix A Top-K, D3 query-jerk scan cache)."""
+    """Modular pluggable QSA MQA indexer upgrade config.
+
+    Supports both baseline/legacy pluggable mode (q5_block4=False) and full Q5 zero-retrain
+    drop-in mode (q5_block4=True): Block-4 pool-before-norm D4/4D4+H64 (85 B/tok) or E8+H64
+    (165 B/tok), Hadamard-domain DetReduce Fix A 0-ULP ReLU Top-K scoring, and Pre-RoPE
+    normalized D3-EMA adaptive scan caching.
+    """
 
     key_mode: str = "fp8"
     deterministic_topk_fix_a: bool = True
-    query_jerk_refresh_thresh: float = 0.0  # 0.0 disables scan reuse; >0 enables D3 query-jerk caching
+    query_jerk_refresh_thresh: float = 0.0  # 0.0 disables legacy fixed-thresh reuse; >0 enables reuse
     top_k_budget: int = 2048
+    q5_block4: bool = False
+    compress_ratio: int = 4
+    hadamard_domain_scoring: bool = False
+    pre_rope_d3_ema: bool = False
+    d3_ema_alpha: float = 0.5
+    d3_norm_kappa: float = 1.5
+    d3_max_stale_steps: int = 16
+    hard_topk_blocks: int = 512
+    asym_bg_lambda: float = 0.0  # Strictly opt-in (0.0 disables); zero-shot Snowflake/ring excluded
 
     def __post_init__(self) -> None:
         require(self.key_mode in ("fp8", "d4_h64", "e8_h64"), "QSA_KEY_MODE", f"unsupported key_mode={self.key_mode!r}")
@@ -891,41 +908,362 @@ class QSAIndexerConfig:
         require(self.query_jerk_refresh_thresh >= 0.0, "QSA_JERK_NEG", "query_jerk_refresh_thresh must be >= 0")
         require_exact_int(self.top_k_budget, "QSA_BUDGET", "top_k_budget")
         require(self.top_k_budget >= 1, "QSA_BUDGET", "top_k_budget must be >= 1")
+        require_exact_int(self.compress_ratio, "QSA_COMP_RATIO", "compress_ratio")
+        require(self.compress_ratio >= 1, "QSA_COMP_RATIO", "compress_ratio must be >= 1")
+        require_finite_real(self.d3_ema_alpha, "QSA_EMA_ALPHA", "d3_ema_alpha")
+        require(0.0 < self.d3_ema_alpha <= 1.0, "QSA_EMA_ALPHA", "d3_ema_alpha must be in (0, 1]")
+        require_finite_real(self.d3_norm_kappa, "QSA_NORM_KAPPA", "d3_norm_kappa")
+        require(self.d3_norm_kappa >= 0.0, "QSA_NORM_KAPPA", "d3_norm_kappa must be >= 0")
+        require_exact_int(self.d3_max_stale_steps, "QSA_MAX_STALE", "d3_max_stale_steps")
+        require(self.d3_max_stale_steps >= 1, "QSA_MAX_STALE", "d3_max_stale_steps must be >= 1")
+        require_exact_int(self.hard_topk_blocks, "QSA_TOPK_BLK", "hard_topk_blocks")
+        require(self.hard_topk_blocks >= 1, "QSA_TOPK_BLK", "hard_topk_blocks must be >= 1")
+        require_finite_real(self.asym_bg_lambda, "QSA_BG_LAM", "asym_bg_lambda")
+        require(self.asym_bg_lambda >= 0.0, "QSA_BG_LAM", "asym_bg_lambda must be >= 0")
+
+    @classmethod
+    def q5_dropin_d4(
+        cls,
+        *,
+        hard_topk_blocks: int = 512,
+        d3_norm_kappa: float = 1.5,
+        d3_max_stale_steps: int = 16,
+        asym_bg_lambda: float = 0.0,
+    ) -> "QSAIndexerConfig":
+        """Canonical Q5 zero-retrain drop-in (D4/4D4+H64 85 B/tok, 0-ULP Fix A, Pre-RoPE D3-EMA)."""
+        return cls(
+            key_mode="d4_h64",
+            deterministic_topk_fix_a=True,
+            query_jerk_refresh_thresh=0.0,
+            top_k_budget=hard_topk_blocks * 4,
+            q5_block4=True,
+            compress_ratio=4,
+            hadamard_domain_scoring=True,
+            pre_rope_d3_ema=True,
+            d3_ema_alpha=0.5,
+            d3_norm_kappa=d3_norm_kappa,
+            d3_max_stale_steps=d3_max_stale_steps,
+            hard_topk_blocks=hard_topk_blocks,
+            asym_bg_lambda=asym_bg_lambda,
+        )
+
+    @classmethod
+    def q5_dropin_e8(
+        cls,
+        *,
+        hard_topk_blocks: int = 512,
+        d3_norm_kappa: float = 1.5,
+        d3_max_stale_steps: int = 16,
+        asym_bg_lambda: float = 0.0,
+    ) -> "QSAIndexerConfig":
+        """High-precision Q5 zero-retrain drop-in (E8/16E8+H64 165 B/tok, 0-ULP Fix A, Pre-RoPE D3-EMA)."""
+        return cls(
+            key_mode="e8_h64",
+            deterministic_topk_fix_a=True,
+            query_jerk_refresh_thresh=0.0,
+            top_k_budget=hard_topk_blocks * 4,
+            q5_block4=True,
+            compress_ratio=4,
+            hadamard_domain_scoring=True,
+            pre_rope_d3_ema=True,
+            d3_ema_alpha=0.5,
+            d3_norm_kappa=d3_norm_kappa,
+            d3_max_stale_steps=d3_max_stale_steps,
+            hard_topk_blocks=hard_topk_blocks,
+            asym_bg_lambda=asym_bg_lambda,
+        )
+
+
+def _hadamard_block_size_for_dim(d_dim: int) -> int:
+    """Return Sylvester Hadamard block size aligned to the RoPE/NoPE boundary (64 for 128-d)."""
+    if d_dim >= 64 and (d_dim % 64) == 0:
+        return 64
+    blk = d_dim // 2
+    if blk >= 2 and (blk & (blk - 1)) == 0:
+        return blk
+    require(d_dim >= 2 and (d_dim & (d_dim - 1)) == 0, "QSA_HAD_DIM", f"indexer dim {d_dim} must be power of 2")
+    return d_dim
+
+
+def qsa_apply_hadamard_blocks_torch(x: Any) -> Any:
+    """Apply orthogonal H_blk (+) H_blk across the last dimension (H64 (+) H64 for d=128)."""
+    d_dim = int(x.shape[-1])
+    blk = _hadamard_block_size_for_dim(d_dim)
+    orig_shape = x.shape
+    orig_dtype = x.dtype
+    y = fwht_orth_torch(x.to(x.device, dtype=__import__("torch").float64).reshape(-1, blk), blk)
+    return y.reshape(orig_shape).to(dtype=orig_dtype)
+
+
+def qsa_fix_a_hadamard_scores_torch(
+    q_h: Any,
+    k_blk: Any,
+    *,
+    k_topk: int = 512,
+    n_splits: int = 1,
+    split_order: Sequence[int] | None = None,
+    head_order: Sequence[int] | None = None,
+    asym_bg_lambda: float = 0.0,
+) -> tuple[Any, Any, list[int]]:
+    """DetReduce-Core Fix A exact Q_safe int64 0-ULP QSA weight-free ReLU scorer & canonical Top-K.
+
+    Guarantees 0-ULP bit-exact invariance across arbitrary split-K partitions, head summation
+    orders, and batch compositions via per-query pow2 amax and exact integer ReLU + summation.
+    q_h: [H_idx, D] (already Hadamard-transformed), k_blk: [N_blk, D] (Hadamard-transformed).
+    Returns (tot_i64 [N_blk], scores_f32 [N_blk], topk_block_indices sorted ascending).
+    """
+    import torch
+
+    qf = q_h.to(device="cpu", dtype=torch.float64)
+    kf = k_blk.to(device="cpu", dtype=torch.float64)
+    require(qf.ndim == 2 and kf.ndim == 2, "QSA_FIXA_NDIM", "expected 2D q_h and k_blk")
+    n_heads, d_dim = int(qf.shape[0]), int(qf.shape[1])
+    n_blk = int(kf.shape[0])
+    require(int(kf.shape[1]) == d_dim, "QSA_FIXA_DIM", f"{int(kf.shape[1])} != {d_dim}")
+    require(n_blk > 0 and n_heads > 0, "QSA_FIXA_EMPTY", "empty q_h or k_blk")
+    require(d_dim % n_splits == 0, "QSA_FIXA_SPLIT", f"d={d_dim} not divisible by n_splits={n_splits}")
+    require(bool(torch.isfinite(qf).all().item()) and bool(torch.isfinite(kf).all().item()), "QSA_FIXA_FINITE", "non-finite input")
+
+    if asym_bg_lambda > 0.0 and n_blk >= 2:
+        # Opt-in O(1) asymmetric background-centroid defense (strictly off when asym_bg_lambda == 0.0)
+        k_mean = kf.mean(dim=0, keepdim=True)
+        k_norm = torch.linalg.vector_norm(k_mean, dim=-1, keepdim=True).clamp_min(1e-12)
+        mu_bg = k_mean / k_norm
+        proj = (qf @ mu_bg.t()) * mu_bg
+        qf = qf - float(asym_bg_lambda) * proj
+
+    q_amax = ceil_pow2(float(qf.abs().amax().item()))
+    k_amax = ceil_pow2(float(kf.abs().amax().item()))
+    max_prod = max(q_amax * k_amax, 1e-30)
+    q_safe = safe_radix_shift(max_prod, max(1, n_heads * d_dim))
+    scale_2q = math.ldexp(1.0, q_safe)
+
+    chunk = d_dim // n_splits
+    s_ord = tuple(range(n_splits)) if split_order is None else tuple(split_order)
+    h_ord = tuple(range(n_heads)) if head_order is None else tuple(head_order)
+
+    dot_i64 = torch.zeros((n_blk, n_heads), dtype=torch.int64)
+    for s_idx in s_ord:
+        lo = int(s_idx) * chunk
+        hi = lo + chunk
+        prods = kf[:, None, lo:hi] * qf[None, :, lo:hi]
+        terms = torch.round(prods * scale_2q).to(torch.int64)
+        dot_i64 = dot_i64 + terms.sum(dim=-1, dtype=torch.int64)
+
+    relu_i64 = torch.clamp_min(dot_i64, 0)
+    tot_i64 = torch.zeros((n_blk,), dtype=torch.int64)
+    for h in h_ord:
+        tot_i64 = tot_i64 + relu_i64[:, int(h)]
+
+    scores_f32 = (tot_i64.to(torch.float64) * math.ldexp(1.0, -q_safe) / math.sqrt(float(d_dim))).to(torch.float32)
+
+    # Canonical deterministic Top-K tie-break: (-score_i64 ASC, block_idx ASC)
+    k_eff = min(int(k_topk), n_blk)
+    tot_list = tot_i64.tolist()
+    ranked = sorted(range(n_blk), key=lambda bi: (-int(tot_list[bi]), bi))
+    topk_blocks = sorted(ranked[:k_eff])
+    return tot_i64, scores_f32, topk_blocks
 
 
 class QSAIndexerBackend:
-    """Pluggable QSA MQA indexer strategy (key compression, Fix A 0-ULP scoring, D3 query-jerk cache)."""
+    """Pluggable QSA MQA indexer strategy (key compression, Fix A 0-ULP scoring, Pre-RoPE D3-EMA cache)."""
 
     def __init__(self, cfg: QSAIndexerConfig | None = None) -> None:
         self.cfg = cfg or QSAIndexerConfig()
         self.scan_refreshes = 0
         self.scan_cache_hits = 0
+        self.blocks_compressed = 0
 
     def reset_stats(self) -> None:
         self.scan_refreshes = 0
         self.scan_cache_hits = 0
+        self.blocks_compressed = 0
 
-    def compress_indexer_key(self, ik: Any) -> Any:
+    def compress_indexer_key(self, ik: Any, *, already_hadamard: bool = False) -> Any:
         """Compress QSA indexer key tensor according to pluggable key_mode (fp8, d4_h64, e8_h64)."""
         import torch
 
         if self.cfg.key_mode == "fp8":
-            # Simulate symmetric FP8 E4M3 range quantization on indexer keys
             x = ik.to(torch.float32)
             amax = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
             sc = amax / FP8_E4M3_MAX
             q = torch.round((x / sc) * 8.0) / 8.0
             return (q * sc).to(ik.dtype)
-        # D4+H64 or E8+H64 lattice key compression (requires numel % 64 == 0; pad last dim if tiny mock)
+        # D4+H64 or E8+H64 lattice key compression (pad to 64 only for tiny mock dims < 64)
         orig_shape = tuple(ik.shape)
         flat = ik.reshape(-1)
         pad = (64 - (int(flat.numel()) % 64)) % 64
         padded = torch.nn.functional.pad(flat, (0, pad)) if pad > 0 else flat
         codec_id = CODEC_D4_4D4_H64 if self.cfg.key_mode == "d4_h64" else CODEC_E8_H64
-        _, dq, _, rt_err = pack_tensor_torch(padded, codec_id)
+        if already_hadamard and codec_id == CODEC_D4_4D4_H64:
+            # Undo H64 before pack_tensor_torch (which applies H64 internally) so stored domain stays exact
+            padded_in = fwht_orth_torch(padded.to(torch.float64).reshape(-1, 64), 64).reshape(-1).to(ik.dtype)
+            _, dq, _, rt_err = pack_tensor_torch(padded_in, codec_id)
+            dq = fwht_orth_torch(dq.to(torch.float64).reshape(-1, 64), 64).reshape(-1).to(ik.dtype)
+        else:
+            _, dq, _, rt_err = pack_tensor_torch(padded, codec_id)
         require(rt_err <= 1e-9, "QSA_KEY_RT_ERR", f"indexer key lattice rt_err={rt_err}")
         out = dq[: int(flat.numel())] if pad > 0 else dq
         return out.reshape(orig_shape).to(device=ik.device, dtype=ik.dtype)
+
+    def _update_pre_rope_d3_ema(self, q_pre_vec: list[float], kv_cache: dict[str, Any]) -> tuple[bool, float]:
+        """Update Pre-RoPE normalized D3-EMA query-jerk monitor; returns (is_cache_hit, m3_val)."""
+        alpha = self.cfg.d3_ema_alpha
+        ema_prev = kv_cache.get("q5_q_pre_ema")
+        if ema_prev is None:
+            q_ema = list(q_pre_vec)
+        else:
+            q_ema = [alpha * a + (1.0 - alpha) * b for a, b in zip(q_pre_vec, ema_prev)]
+        kv_cache["q5_q_pre_ema"] = q_ema
+
+        hist: list[list[float]] = kv_cache.setdefault("q5_q_pre_hist", [])
+        hist.append(q_ema)
+        if len(hist) > 4:
+            del hist[:-4]
+
+        stale = int(kv_cache.get("q5_stale_steps", 0))
+        if len(hist) < 4:
+            kv_cache["q5_stale_steps"] = 0
+            return False, float("inf")
+
+        m3 = depth_jerk_energy_py(hist)
+        slow_ema = kv_cache.get("q5_m3_slow_ema")
+        if slow_ema is None:
+            slow_new = max(m3, 1e-6)
+            kv_cache["q5_m3_slow_ema"] = slow_new
+            kv_cache["q5_stale_steps"] = 0
+            return False, m3
+
+        # Running slow-EMA normalization prevents saturation under high query-noise regimes
+        thresh = self.cfg.d3_norm_kappa * float(slow_ema)
+        if self.cfg.query_jerk_refresh_thresh > 0.0:
+            thresh = max(thresh, self.cfg.query_jerk_refresh_thresh)
+        kv_cache["q5_m3_slow_ema"] = 0.9 * float(slow_ema) + 0.1 * max(m3, 1e-6)
+
+        if (m3 <= thresh) and (stale < self.cfg.d3_max_stale_steps) and (kv_cache.get("q5_cached_topk_blocks") is not None):
+            kv_cache["q5_stale_steps"] = stale + 1
+            return True, m3
+        kv_cache["q5_stale_steps"] = 0
+        return False, m3
+
+    def q5_update_and_sparse_mask(
+        self,
+        *,
+        iq_pre: Any,
+        iq_rot: Any,
+        ik_raw: Any,
+        k_layernorm: Any,
+        apply_rot_fn: Any,
+        past_len: int,
+        kv_cache: dict[str, Any] | None,
+        commit_kv: bool,
+    ) -> Any:
+        """Execute full Q5 Block-4 Hadamard-domain Fix A + Pre-RoPE D3-EMA sparse masking.
+
+        Returns additive mask [B, 1, S, T_total] with 0.0 for selected tokens and -1e9 masked.
+        """
+        import torch
+
+        b, s, n_q_idx, d_idx = iq_rot.shape
+        t_total = past_len + s
+        c_ratio = self.cfg.compress_ratio
+
+        # Gather rolling tail + new raw keys -> complete 4-token blocks (pool-before-norm!)
+        if kv_cache is not None and kv_cache.get("q5_k_tail") is not None:
+            k_tail_prev = kv_cache["q5_k_tail"].to(ik_raw.device, dtype=ik_raw.dtype)
+            k_stream = torch.cat((k_tail_prev, ik_raw), dim=1)
+        else:
+            k_stream = ik_raw
+        n_stream = int(k_stream.shape[1])
+        n_new_blks = n_stream // c_ratio
+        rem_tail = n_stream % c_ratio
+
+        prev_blks = kv_cache.get("q5_k_blocks_had") if kv_cache is not None else None
+        n_prev_blks = int(prev_blks.shape[1]) if prev_blks is not None else 0
+
+        if n_new_blks > 0:
+            k_complete = k_stream[:, : n_new_blks * c_ratio, :, :].reshape(b, n_new_blks, c_ratio, 1, d_idx)
+            k_pool = k_complete.to(torch.float32).mean(dim=2).to(ik_raw.dtype)  # [B, n_new, 1, D]
+            k_norm = k_layernorm(k_pool)
+            blk_starts = [c_ratio * (n_prev_blks + bi) for bi in range(n_new_blks)]
+            k_rot = apply_rot_fn(k_norm, blk_starts)
+            k_had = qsa_apply_hadamard_blocks_torch(k_rot) if self.cfg.hadamard_domain_scoring else k_rot
+            k_comp = self.compress_indexer_key(k_had, already_hadamard=self.cfg.hadamard_domain_scoring)
+            self.blocks_compressed += n_new_blks
+            k_blks_all = torch.cat((prev_blks.to(k_comp.device), k_comp), dim=1) if prev_blks is not None else k_comp
+        else:
+            k_blks_all = prev_blks
+
+        k_tail_new = k_stream[:, n_new_blks * c_ratio :, :, :] if rem_tail > 0 else None
+        if kv_cache is not None and commit_kv:
+            kv_cache["q5_k_blocks_had"] = k_blks_all.detach() if k_blks_all is not None else None
+            kv_cache["q5_k_tail"] = k_tail_new.detach() if k_tail_new is not None else None
+
+        n_blks_total = int(k_blks_all.shape[1]) if k_blks_all is not None else 0
+        mask = torch.zeros((b, 1, s, t_total), device=iq_rot.device, dtype=torch.float32)
+        if n_blks_total <= self.cfg.hard_topk_blocks:
+            # All completed blocks fit within sparse budget; update D3-EMA history & count refresh/hit
+            if s == 1 and kv_cache is not None and self.cfg.pre_rope_d3_ema:
+                q_pre_mean = iq_pre[0, 0].mean(dim=0).detach().to("cpu", torch.float32).tolist()
+                is_hit, _ = self._update_pre_rope_d3_ema([float(v) for v in q_pre_mean], kv_cache)
+                if is_hit:
+                    self.scan_cache_hits += 1
+                else:
+                    self.scan_refreshes += 1
+                    kv_cache["q5_cached_topk_blocks"] = list(range(n_blks_total))
+            else:
+                self.scan_refreshes += 1
+            return mask
+
+        # Hard Top-K block selection in Hadamard domain using DetReduce Fix A 0-ULP ReLU int64
+        iq_had = qsa_apply_hadamard_blocks_torch(iq_rot) if self.cfg.hadamard_domain_scoring else iq_rot
+        mask.fill_(-1e9)
+        for bi_batch in range(b):
+            k_mat = k_blks_all[bi_batch, :, 0, :]  # [N_blk, D]
+            for s_i in range(s):
+                cur_pos = past_len + s_i
+                visible_blks = min(n_blks_total, (cur_pos + 1) // c_ratio)
+                sel_blocks: list[int]
+                if visible_blks <= self.cfg.hard_topk_blocks:
+                    sel_blocks = list(range(visible_blks))
+                    self.scan_refreshes += 1
+                elif s == 1 and bi_batch == 0 and kv_cache is not None and self.cfg.pre_rope_d3_ema:
+                    q_pre_mean = iq_pre[0, 0].mean(dim=0).detach().to("cpu", torch.float32).tolist()
+                    is_hit, _ = self._update_pre_rope_d3_ema([float(v) for v in q_pre_mean], kv_cache)
+                    if is_hit:
+                        prev_sel = list(kv_cache["q5_cached_topk_blocks"])
+                        # Always include newest completed block on cache hit (O(1) local inclusion)
+                        newest = visible_blks - 1
+                        if newest >= 0 and newest not in prev_sel:
+                            prev_sel.append(newest)
+                        sel_blocks = sorted(set(prev_sel))[-self.cfg.hard_topk_blocks :]
+                        self.scan_cache_hits += 1
+                    else:
+                        _, _, sel_blocks = qsa_fix_a_hadamard_scores_torch(
+                            iq_had[bi_batch, s_i],
+                            k_mat[:visible_blks],
+                            k_topk=self.cfg.hard_topk_blocks,
+                            asym_bg_lambda=self.cfg.asym_bg_lambda,
+                        )
+                        kv_cache["q5_cached_topk_blocks"] = list(sel_blocks)
+                        self.scan_refreshes += 1
+                else:
+                    _, _, sel_blocks = qsa_fix_a_hadamard_scores_torch(
+                        iq_had[bi_batch, s_i],
+                        k_mat[:visible_blks],
+                        k_topk=self.cfg.hard_topk_blocks,
+                        asym_bg_lambda=self.cfg.asym_bg_lambda,
+                    )
+                    self.scan_refreshes += 1
+                for blk_id in sel_blocks:
+                    t0 = blk_id * c_ratio
+                    t1 = min(cur_pos + 1, t0 + c_ratio)
+                    mask[bi_batch, 0, s_i, t0:t1] = 0.0
+                # Always keep rolling tail tokens (<= c_ratio - 1) unmasked
+                tail_start = visible_blks * c_ratio
+                if tail_start <= cur_pos:
+                    mask[bi_batch, 0, s_i, tail_start : cur_pos + 1] = 0.0
+        return mask
 
     def score_and_bias(
         self,
@@ -1185,13 +1523,19 @@ def build_qwen4_text_model(cfg: Qwen4ArchConfig, *, dtype: Any = None) -> Any:
             self.q_layernorm = RMSNorm(cfg.indexer_head_dim, eps=cfg.rms_norm_eps)
             self.k_layernorm = RMSNorm(cfg.indexer_head_dim, eps=cfg.rms_norm_eps)
 
-        def forward(self, x: Any) -> tuple[Any, Any]:
+        def forward_raw(self, x: Any) -> tuple[Any, Any]:
+            """Return (iq_pre_rope_normed, ik_raw_unnormed) for Q5 Block-4 pool-before-norm pipeline."""
             b, s, _ = x.shape
             qk = self.index_qk_proj(x)
             qd = cfg.indexer_n_heads * cfg.indexer_head_dim
-            iq = self.q_layernorm(qk[..., :qd].reshape(b, s, cfg.indexer_n_heads, cfg.indexer_head_dim))
-            ik = self.k_layernorm(qk[..., qd:].reshape(b, s, cfg.indexer_kv_heads, cfg.indexer_head_dim))
-            return iq, ik
+            iq_pre = self.q_layernorm(qk[..., :qd].reshape(b, s, cfg.indexer_n_heads, cfg.indexer_head_dim))
+            ik_raw = qk[..., qd:].reshape(b, s, cfg.indexer_kv_heads, cfg.indexer_head_dim)
+            return iq_pre, ik_raw
+
+        def forward(self, x: Any) -> tuple[Any, Any]:
+            iq_pre, ik_raw = self.forward_raw(x)
+            ik = self.k_layernorm(ik_raw)
+            return iq_pre, ik
 
     class QSAFullAttention(nn.Module):
         """Qwen4 Sparse Full Attention with sigmoid output gate, QK-norm, NVFP4 KV cache, and indexer."""
@@ -1228,9 +1572,15 @@ def build_qwen4_text_model(cfg: Qwen4ArchConfig, *, dtype: Any = None) -> Any:
             q = self.q_norm(q_raw)
             k = self.k_norm(self.k_proj(x).reshape(b, s, nkv, hd))
             v = self.v_proj(x).reshape(b, s, nkv, hd)
-            iq, ik = self.indexer(x)
-            if qsa_indexer_backend is not None:
-                ik = qsa_indexer_backend.compress_indexer_key(ik)
+            use_q5 = (qsa_indexer_backend is not None) and bool(qsa_indexer_backend.cfg.q5_block4)
+            if use_q5:
+                iq_pre, ik_raw = self.indexer.forward_raw(x)
+                ik = self.indexer.k_layernorm(ik_raw)
+            else:
+                iq_pre, ik = self.indexer(x)
+                ik_raw = None
+                if qsa_indexer_backend is not None:
+                    ik = qsa_indexer_backend.compress_indexer_key(ik)
 
             # Apply partial RoPE in high precision (FP64 if x is FP64, else FP32) on first 25% of head_dim
             acc_dt = torch.float64 if x.dtype == torch.float64 else torch.float32
@@ -1248,6 +1598,19 @@ def build_qwen4_text_model(cfg: Qwen4ArchConfig, *, dtype: Any = None) -> Any:
                 t_r, t_p = t_hi[..., :rot_dim], t_hi[..., rot_dim:]
                 t1, t2 = t_r[..., 0::2], t_r[..., 1::2]
                 out_r = torch.stack((t1 * cos_f - t2 * sin_f, t1 * sin_f + t2 * cos_f), dim=-1).flatten(-2)
+                return torch.cat((out_r, t_p), dim=-1).to(t.dtype)
+
+            def _apply_rot_idx(t: Any, pos_seq: Sequence[int]) -> Any:
+                idx_rot = max(2, (cfg.indexer_head_dim // 2) & ~1)
+                p_t = torch.tensor(pos_seq, device=t.device, dtype=acc_dt)
+                inv_f = 1.0 / (10000000.0 ** (torch.arange(0, idx_rot, 2, device=t.device, dtype=acc_dt) / float(idx_rot)))
+                fr = torch.outer(p_t, inv_f)
+                cf = torch.cos(fr)[None, :, None, :]
+                sf = torch.sin(fr)[None, :, None, :]
+                t_hi = t.to(acc_dt)
+                t_r, t_p = t_hi[..., :idx_rot], t_hi[..., idx_rot:]
+                t1, t2 = t_r[..., 0::2], t_r[..., 1::2]
+                out_r = torch.stack((t1 * cf - t2 * sf, t1 * sf + t2 * cf), dim=-1).flatten(-2)
                 return torch.cat((out_r, t_p), dim=-1).to(t.dtype)
 
             q = _apply_rot(q)
@@ -1273,15 +1636,29 @@ def build_qwen4_text_model(cfg: Qwen4ArchConfig, *, dtype: Any = None) -> Any:
             v_rep = v_all.repeat_interleave(rep, dim=2)
             t_len = int(k_all.shape[1])
 
-            # Compute causal attention scores in high precision + pluggable sparse indexer bias
+            # Compute causal attention scores in high precision + pluggable sparse indexer
             scores = torch.einsum("bsnd,btnd->bnst", q.to(acc_dt), k_rep.to(acc_dt)) / math.sqrt(float(hd))
-            if qsa_indexer_backend is not None:
-                idx_score = qsa_indexer_backend.score_and_bias(
-                    iq, ik_all, kv_cache=kv_cache if commit_kv else None, deterministic_fix_a=deterministic_fix_a
+            if use_q5 and qsa_indexer_backend is not None:
+                iq_rot = _apply_rot_idx(iq_pre, list(range(past_len, past_len + s)))
+                q5_mask = qsa_indexer_backend.q5_update_and_sparse_mask(
+                    iq_pre=iq_pre,
+                    iq_rot=iq_rot,
+                    ik_raw=ik_raw,
+                    k_layernorm=self.indexer.k_layernorm,
+                    apply_rot_fn=_apply_rot_idx,
+                    past_len=past_len,
+                    kv_cache=kv_cache,
+                    commit_kv=commit_kv,
                 ).to(acc_dt)
+                scores = scores + q5_mask
+            elif qsa_indexer_backend is not None:
+                idx_score = qsa_indexer_backend.score_and_bias(
+                    iq_pre, ik_all, kv_cache=kv_cache if commit_kv else None, deterministic_fix_a=deterministic_fix_a
+                ).to(acc_dt)
+                scores = scores + 0.01 * idx_score
             else:
-                idx_score = torch.einsum("bsgd,btkd->bgst", iq.to(acc_dt), ik_all.to(acc_dt)).mean(dim=1, keepdim=True)
-            scores = scores + 0.01 * idx_score
+                idx_score = torch.einsum("bsgd,btkd->bgst", iq_pre.to(acc_dt), ik_all.to(acc_dt)).mean(dim=1, keepdim=True)
+                scores = scores + 0.01 * idx_score
             # Causal mask
             q_pos = torch.arange(past_len, past_len + s, device=x.device)[:, None]
             k_pos = torch.arange(0, t_len, device=x.device)[None, :]
@@ -1722,6 +2099,10 @@ class SiliQwen4Runtime:
         self.qsa_indexer_backend: QSAIndexerBackend | None = (
             QSAIndexerBackend(qsa_indexer_cfg) if qsa_indexer_cfg is not None else None
         )
+        manifest_ple_hdr = verify_info.get("manifest", {}).get("slqw4ple_header_v4")
+        self.slqw4ple_header: PLEOptHeaderV4 | None = (
+            PLEOptHeaderV4.verify_manifest_dict(manifest_ple_hdr) if manifest_ple_hdr is not None else None
+        )
         self.caches: list[dict[str, Any]] = [{} for _ in range(cfg.num_layers)]
 
         if self.enable_sililoop:
@@ -1893,9 +2274,13 @@ class SiliQwen4Runtime:
             "qsa_indexer_stats": (
                 {
                     "key_mode": self.qsa_indexer_backend.cfg.key_mode,
+                    "q5_block4": self.qsa_indexer_backend.cfg.q5_block4,
+                    "hadamard_domain_scoring": self.qsa_indexer_backend.cfg.hadamard_domain_scoring,
+                    "pre_rope_d3_ema": self.qsa_indexer_backend.cfg.pre_rope_d3_ema,
                     "deterministic_topk_fix_a": self.qsa_indexer_backend.cfg.deterministic_topk_fix_a,
                     "scan_refreshes": self.qsa_indexer_backend.scan_refreshes,
                     "scan_cache_hits": self.qsa_indexer_backend.scan_cache_hits,
+                    "blocks_compressed": self.qsa_indexer_backend.blocks_compressed,
                 }
                 if self.qsa_indexer_backend is not None
                 else None

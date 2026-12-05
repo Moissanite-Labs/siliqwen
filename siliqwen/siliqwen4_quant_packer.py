@@ -34,6 +34,7 @@ if __name__ == "__main__" and not __package__:
 from .siliqwen4_codecs import (
     CODEC_D4_4D4_H64,
     CODEC_D4_4D4STAR_H64,
+    CODEC_D4_SHIFT256_H64,
     CODEC_E8_H64,
     CODEC_E8_PLE_OFFLINE,
     CODEC_FP32_RAW,
@@ -46,11 +47,15 @@ from .siliqwen4_codecs import (
     ENERGY_POWER_STATUS_UNCONTROLLED,
     FLAG_DETREDUCE_FIX_A,
     FLAG_KN_APPLIED,
+    FLAG_PLE_CENTROID_RESIDUAL,
     FLAG_PLE_GL_WHITENED,
     FLAG_PLE_H128_FOLDED,
+    FLAG_PLE_MXFP8_PROJ,
     FLAG_PLE_TOKEN_MAJOR_ZIPF,
+    FLAG_QSA_Q5_BLOCK4_D4,
     FLAG_SILILOOP_ATTACHED,
     GIB,
+    PLE_LAYOUT_CENTROID_TOKENPAGE,
     PLE_LAYOUT_SHARDED,
     PLE_LAYOUT_TOKEN_MAJOR_ZIPF,
     PLE_VALID_LAYOUTS,
@@ -89,6 +94,28 @@ from .siliqwen4_codecs import (
     write_json_strict_file,
     write_slqw4_archive,
 )
+from .siliqwen4_ple_tokgroup import (
+    CENTROID_DISABLED_ID,
+    PLE_FLAG_GL_WHITENED,
+    PLE_FLAG_HAS_CENTROID_RESIDUAL,
+    PLE_FLAG_HAS_GPU_NGRAM_HOT_CACHE,
+    PLE_FLAG_HAS_TOKENPAGE_INDIRECTION,
+    PLE_MODE_CENTROID_RESIDUAL_TOKENPAGE,
+    PLE_MODE_FULLRANK_GL_ZIPF,
+    PLE_PROJ_DTYPE_E8_4P125BPW,
+    PLE_PROJ_DTYPE_MXFP8_8P25BPW,
+    PLE_VALID_MODES,
+    SLQW4PLE_GPU_CACHE_BYTES,
+    SLQW4PLE_TIER15_PLE_BYTES,
+    SLQW4PLE_TIER20_PLE_BYTES,
+    TIER_D4_SHIFT256_2B,
+    PLEOptHeaderV4,
+    compute_slqw4ple_and_q5_b2_pro_summary,
+    decide_slqw4ple_mode,
+    pack_slqw4_ple_descriptor,
+    unpack_slqw4_ple_descriptor,
+    verify_d4_shifted_256_exact,
+)
 from .siliqwen4_runtime import (
     Hyst2MoECache256,
     NvmlEnergyMonitorV4,
@@ -103,28 +130,39 @@ from .siliqwen4_runtime import (
     init_qwen4_model_deterministic,
     max_ulp_diff_fp32,
     monna8,
+    qsa_fix_a_hadamard_scores_torch,
     sha256_fp32_bytes,
 )
 
 
 @dataclasses.dataclass(frozen=True)
 class PLEOptConfig:
-    """Modular PLE optimization hook (supports Token-Major/Zipf layout, GL(d) whitening, & codec swap)."""
+    """Modular PLE optimization & SLQW4PLE ABI hook (TokenPage layout, GL(d) whitening, MXFP8 proj, D4/E8)."""
 
     layout: str = PLE_LAYOUT_SHARDED
     codec_name: str = "e8_ple_offline"
     gl_whiten: bool = True
     hot_gpu_rows: int = 0
+    ple_mode: int = PLE_MODE_FULLRANK_GL_ZIPF
+    mxfp8_ple_proj: bool = False
+    num_centroids: int = 0
+    gpu_hot_bi_slots: int = 0
+    gpu_hot_tri_slots: int = 0
+    gpu_hot_uni_slots: int = 0
 
     def __post_init__(self) -> None:
         require(self.layout in PLE_VALID_LAYOUTS, "PLE_BAD_LAYOUT", f"unsupported ple layout: {self.layout!r}")
         require(
-            self.codec_name in ("e8_ple_offline", "d4_4d4_h64", "d4_4d4star_h64"),
+            self.codec_name in ("e8_ple_offline", "d4_4d4_h64", "d4_4d4star_h64", "d4_shift256_h64"),
             "PLE_BAD_CODEC",
             f"unsupported ple codec: {self.codec_name!r}",
         )
         require_exact_int(self.hot_gpu_rows, "PLE_HOT_ROWS", "hot_gpu_rows")
         require(self.hot_gpu_rows >= 0, "PLE_HOT_ROWS", "hot_gpu_rows must be >= 0")
+        require_exact_int(self.ple_mode, "PLE_BAD_MODE", "ple_mode")
+        require(self.ple_mode in PLE_VALID_MODES, "PLE_BAD_MODE", f"unsupported ple_mode={self.ple_mode}")
+        require_exact_int(self.num_centroids, "PLE_N_CENT", "num_centroids")
+        require(0 <= self.num_centroids < 65536, "PLE_N_CENT", "num_centroids must be in 0..65535")
 
     @property
     def codec_id(self) -> int:
@@ -436,6 +474,15 @@ def select_codec_and_residency(
             if nel % 32 != 0:
                 return CODEC_FP32_RAW, RESIDENCY_GPU
         return CODEC_MXFP8_G32, RESIDENCY_GPU
+    if group == "ple_overhead_mat" and p_opt.mxfp8_ple_proj:
+        # Protect ple.key_proj & ple.value_proj at MXFP8 8.25 bpw (+10.31 MiB) when GL(128)^16 whitened
+        if shape is not None:
+            nel = 1
+            for d in shape:
+                nel *= int(d)
+            if nel % 32 != 0:
+                return CODEC_FP32_RAW, RESIDENCY_GPU
+        return CODEC_MXFP8_G32, RESIDENCY_GPU
     if group in (
         "gdn_linear_attn_mat",
         "lm_head",
@@ -490,6 +537,7 @@ def pack_state_dict_to_slqw4(
     kn_info: Mapping[str, Any] | None = None,
     zipf_hot_orders: Sequence[Sequence[int]] | None = None,
     ple_opt: PLEOptConfig | None = None,
+    qsa_indexer_mode: str = "q5_d4_h64",
     enable_sililoop_flag: bool = False,
     detreduce_verified_flag: bool = True,
     tokens_processed: int = 0,
@@ -557,20 +605,58 @@ def pack_state_dict_to_slqw4(
         flags |= FLAG_KN_APPLIED | FLAG_PLE_H128_FOLDED
         if kn_info.get("ple_gl_whiten"):
             flags |= FLAG_PLE_GL_WHITENED
-    if p_opt.layout == PLE_LAYOUT_TOKEN_MAJOR_ZIPF:
+    if p_opt.layout in (PLE_LAYOUT_TOKEN_MAJOR_ZIPF, PLE_LAYOUT_CENTROID_TOKENPAGE):
         flags |= FLAG_PLE_TOKEN_MAJOR_ZIPF
+    if p_opt.mxfp8_ple_proj:
+        flags |= FLAG_PLE_MXFP8_PROJ
+    if p_opt.layout == PLE_LAYOUT_CENTROID_TOKENPAGE or p_opt.num_centroids > 0:
+        flags |= FLAG_PLE_CENTROID_RESIDUAL
+    if qsa_indexer_mode in ("q5_d4_h64", "q5_e8_h64"):
+        flags |= FLAG_QSA_Q5_BLOCK4_D4
     if enable_sililoop_flag:
         flags |= FLAG_SILILOOP_ATTACHED
     if detreduce_verified_flag:
         flags |= FLAG_DETREDUCE_FIX_A
 
-    # Prepare Token-Major/Zipf PLE optimization hook metadata (consumed by runtime & future ple-opt)
+    # Prepare SLQW4PLE 128-byte verified header metadata whenever SLQW4PLE features are active
+    slqw4ple_hdr_meta: dict[str, Any] | None = None
+    if p_opt.mxfp8_ple_proj or p_opt.layout == PLE_LAYOUT_CENTROID_TOKENPAGE or p_opt.num_centroids > 0:
+        ind_flags = 0
+        if p_opt.gpu_hot_bi_slots > 0 or p_opt.gpu_hot_tri_slots > 0 or p_opt.hot_gpu_rows > 0:
+            ind_flags |= PLE_FLAG_HAS_GPU_NGRAM_HOT_CACHE
+        if p_opt.layout in (PLE_LAYOUT_TOKEN_MAJOR_ZIPF, PLE_LAYOUT_CENTROID_TOKENPAGE):
+            ind_flags |= PLE_FLAG_HAS_TOKENPAGE_INDIRECTION
+        if p_opt.num_centroids > 0:
+            ind_flags |= PLE_FLAG_HAS_CENTROID_RESIDUAL
+        if p_opt.gl_whiten and p_opt.mxfp8_ple_proj:
+            ind_flags |= PLE_FLAG_GL_WHITENED
+        ple_hdr = PLEOptHeaderV4(
+            ple_mode=p_opt.ple_mode,
+            active_head_dim=cfg.ple_head_dim,
+            ple_proj_dtype=PLE_PROJ_DTYPE_MXFP8_8P25BPW if p_opt.mxfp8_ple_proj else PLE_PROJ_DTYPE_E8_4P125BPW,
+            indirection_flags=ind_flags,
+            gpu_hot_bi_slots=p_opt.gpu_hot_bi_slots,
+            gpu_hot_tri_slots=p_opt.gpu_hot_tri_slots,
+            gpu_hot_uni_slots=p_opt.gpu_hot_uni_slots,
+            num_centroids=p_opt.num_centroids,
+            num_descriptors=cfg.vocab_size,
+            payload_bytes=total_payload_bytes,
+            payload_crc32=0,
+            payload_sha256=b"\x00" * 32,
+        )
+        slqw4ple_hdr_meta = ple_hdr.to_manifest_dict()
+
+    # Prepare Token-Major/Zipf & SLQW4PLE optimization metadata
     ple_opt_meta = {
         "layout": p_opt.layout,
         "codec": p_opt.codec_name,
+        "ple_mode": p_opt.ple_mode,
         "gl_whiten": bool(p_opt.gl_whiten),
+        "mxfp8_ple_proj": bool(p_opt.mxfp8_ple_proj),
         "hot_gpu_rows": int(p_opt.hot_gpu_rows),
+        "num_centroids": int(p_opt.num_centroids),
         "token_major_hook_ready": True,
+        "slqw4ple_abi_64bit_ready": True,
     }
     extra_manifest: dict[str, Any] = {
         "upstream_repo": QWEN4_35B_A3B_SPEC["upstream_repo"],
@@ -582,6 +668,7 @@ def pack_state_dict_to_slqw4(
         "calibrated_centroids": {
             "d4_4d4star": 64,
             "d4_4d4": 256,
+            "d4_shift256": 256,
             "e8_voronoi_16": 65536,
         },
         "tokens_processed": int(tokens_processed),
@@ -589,7 +676,10 @@ def pack_state_dict_to_slqw4(
         "max_lattice_rt_err": sanitize_zero_float(max_rt_err),
         "mean_sqnr_db_by_group": mean_sqnr_by_group,
         "ple_opt": ple_opt_meta,
+        "qsa_indexer_mode": qsa_indexer_mode,
     }
+    if slqw4ple_hdr_meta is not None:
+        extra_manifest["slqw4ple_header_v4"] = slqw4ple_hdr_meta
     if kn_info is not None:
         extra_manifest["posttrain_kn"] = {k: v for k, v in kn_info.items()}
     if zipf_hot_orders is not None:
@@ -614,6 +704,7 @@ def pack_state_dict_to_slqw4(
     full_budget = compute_qwen4_8gb_budget(
         sku,
         ple_codec_id=p_opt.codec_id,
+        ple_mxfp8_proj=p_opt.mxfp8_ple_proj,
     )
     gates = {
         "quant_calls_exact": quant_calls == expected_quant_calls,
@@ -671,6 +762,8 @@ def stream_pack_hf_checkpoint(
     *,
     sku: str = PRIMARY_FLAGSHIP_SKU,
     ple_opt: PLEOptConfig | None = None,
+    ple_diagnostic_json: Path | None = None,
+    qsa_indexer_mode: str = "q5_d4_h64",
     apply_kn: bool = True,
     device: str = "cpu",
 ) -> dict[str, Any]:
@@ -678,8 +771,22 @@ def stream_pack_hf_checkpoint(
 
     Keeps the 38.15 GiB Layer-1 PLE n-gram table strictly on host RAM while keeping the 65.26 GiB
     BF16 text-core on GPU (or CPU), fitting 1x g7e.4xlarge (94.97 GiB VRAM + 128 GiB RAM) cleanly.
+    If `ple_diagnostic_json` is supplied (from Step-1 `diagnose_real_qwen4_ple.py`), applies the
+    measured real-weight `packing_decision` automatically.
     """
     import torch
+
+    eff_ple_opt = ple_opt or PLEOptConfig()
+    if ple_diagnostic_json is not None:
+        diag = load_json_strict_file(ple_diagnostic_json, label="ple_diagnostic")
+        dec = diag.get("packing_decision", {})
+        if isinstance(dec, dict) and "ple_mode" in dec:
+            eff_ple_opt = dataclasses.replace(
+                eff_ple_opt,
+                ple_mode=int(dec["ple_mode"]),
+                mxfp8_ple_proj=bool(dec.get("mxfp8_ple_proj_required", True)),
+                num_centroids=(16384 if bool(dec.get("enable_global_centroids", False)) else 0),
+            )
 
     cfg_raw = load_json_strict_file(model_dir / "config.json", label="hf_config")
     tcfg = cfg_raw.get("text_config", cfg_raw)
@@ -751,7 +858,7 @@ def stream_pack_hf_checkpoint(
     kn_info = None
     if apply_kn:
         kn_info = apply_qwen4_posttrain_kn_torch(
-            state_dict, arch, ple_gl_whiten=(ple_opt.gl_whiten if ple_opt else True)
+            state_dict, arch, ple_gl_whiten=eff_ple_opt.gl_whiten
         )
     res = pack_state_dict_to_slqw4(
         state_dict,
@@ -759,7 +866,8 @@ def stream_pack_hf_checkpoint(
         out_dir,
         sku=sku,
         kn_info=kn_info,
-        ple_opt=ple_opt,
+        ple_opt=eff_ple_opt,
+        qsa_indexer_mode=qsa_indexer_mode,
     )
     del state_dict
     gc.collect()
@@ -818,8 +926,36 @@ def run_cpu_selftest() -> dict[str, Any]:
         )
     b2_loop8 = compute_qwen4_8gb_budget("B2", sililoop_layers=8, explicit_shadow_gdn=False)
     b2_ple_d4 = compute_qwen4_8gb_budget("B2", ple_codec_id=CODEC_D4_4D4_H64)
+    b2_slqw4ple = compute_qwen4_8gb_budget(
+        "B2",
+        ple_codec_id=CODEC_D4_SHIFT256_H64,
+        ple_mxfp8_proj=True,
+        ple_gpu_cache_bytes=SLQW4PLE_GPU_CACHE_BYTES,
+        ple_effective_bytes=SLQW4PLE_TIER20_PLE_BYTES,
+    )
+    b2_q5_128k = compute_qwen4_8gb_budget("B2", qsa_indexer_mode="q5_d4_h64")
     require(b2_loop8["fits_8gib_64k"] and b2_loop8["sililoop_under_60mb"], "BUDGET_B2_LOOP", "B2+SiliLoop failed")
     require(b2_ple_d4["cpu_weights_bytes"] < budgets["B2"]["cpu_weights_bytes"], "BUDGET_PLE_OPT", "PLE-Opt did not slash RAM")
+    require(b2_slqw4ple["fits_8gib_64k"] and b2_slqw4ple["cpu_weights_bytes"] < 7 * GIB, "BUDGET_SLQW4PLE", "SLQW4PLE failed")
+    require(b2_q5_128k["fits_8gib_128k"], "BUDGET_Q5_128K", "Q5 D4+H64 must fit 128K in 8 GiB VRAM")
+
+    # 3b. Verify SLQW4PLE shifted D4+(1/2)^4 256-pt ball, 64-bit ABI, 128-B header, & Q5 budgets
+    d4_shift_proof = verify_d4_shifted_256_exact()
+    slqw4ple_q5_summary = compute_slqw4ple_and_q5_b2_pro_summary()
+    w64 = pack_slqw4_ple_descriptor(TIER_D4_SHIFT256_2B, 4095, CENTROID_DISABLED_ID, 12345)
+    require(unpack_slqw4_ple_descriptor(w64) == (TIER_D4_SHIFT256_2B, 4095, CENTROID_DISABLED_ID, 12345), "ABI_RT", "64b ABI mismatch")
+    ple_hdr_ok = PLEOptHeaderV4(
+        ple_mode=PLE_MODE_CENTROID_RESIDUAL_TOKENPAGE,
+        active_head_dim=128,
+        ple_proj_dtype=PLE_PROJ_DTYPE_MXFP8_8P25BPW,
+        indirection_flags=PLE_FLAG_HAS_GPU_NGRAM_HOT_CACHE | PLE_FLAG_HAS_TOKENPAGE_INDIRECTION | PLE_FLAG_GL_WHITENED,
+        num_centroids=0,
+        num_descriptors=248320,
+        payload_bytes=SLQW4PLE_TIER20_PLE_BYTES,
+    )
+    require(PLEOptHeaderV4.from_bytes(ple_hdr_ok.to_bytes()) == ple_hdr_ok, "PLE_HDR_RT", "128B header mismatch")
+    require(decide_slqw4ple_mode(min_eta_half=0.95, r2_adj=0.05)["enable_centroids"] is False, "PLE_GATE_REGB", "Reg-B must disable centroids")
+    require(decide_slqw4ple_mode(min_eta_half=0.95, r2_adj=0.69)["enable_centroids"] is True, "PLE_GATE_REGA", "Reg-A must enable centroids")
 
     # 4. Pure-Python PostTrain-KN exact invariance
     w1 = [[rng.gauss(0.0, 1.0) * (10.0 if i == 0 else 0.1) for _ in range(12)] for i in range(8)]
@@ -961,6 +1097,8 @@ def run_cpu_selftest() -> dict[str, Any]:
             for sku, b in budgets.items()
         },
         "ple_opt_d4_ram_gib": b2_ple_d4["cpu_weights_gib"],
+        "d4_shifted_256_proof": d4_shift_proof,
+        "slqw4ple_and_q5_summary": slqw4ple_q5_summary,
         "r5_negative_controls": r5_codes,
         "overall_pass": True,
     }
@@ -1026,7 +1164,17 @@ def run_torch_selftest() -> dict[str, Any]:
             ("B2-Max", PLEOptConfig(layout=PLE_LAYOUT_SHARDED, codec_name="e8_ple_offline", gl_whiten=True), "b2_max"),
             (
                 "B2",
-                PLEOptConfig(layout=PLE_LAYOUT_TOKEN_MAJOR_ZIPF, codec_name="d4_4d4_h64", gl_whiten=True, hot_gpu_rows=32),
+                PLEOptConfig(
+                    layout=PLE_LAYOUT_CENTROID_TOKENPAGE,
+                    codec_name="d4_shift256_h64",
+                    gl_whiten=True,
+                    mxfp8_ple_proj=True,
+                    ple_mode=PLE_MODE_CENTROID_RESIDUAL_TOKENPAGE,
+                    hot_gpu_rows=32,
+                    gpu_hot_bi_slots=64,
+                    gpu_hot_tri_slots=64,
+                    gpu_hot_uni_slots=32,
+                ),
                 "b2_ple_opt",
             ),
         ]
@@ -1122,7 +1270,7 @@ def run_torch_selftest() -> dict[str, Any]:
                     "atomic_nan_rejected": nan_rejected,
                 }
 
-                # Pluggable QSA MQA indexer check: D4+H64 compressed keys + Fix A 0-ULP Top-K + D3 query-jerk cache
+                # Pluggable QSA MQA indexer check: legacy D4+H64 + full Q5 Block-4 Hadamard Fix A + Pre-RoPE D3-EMA
                 rt_qsa = SiliQwen4Runtime.from_archive(
                     arch_p,
                     verdict_path=verd_p,
@@ -1145,12 +1293,48 @@ def run_torch_selftest() -> dict[str, Any]:
                 )
                 q_stats = gen_qsa_1["qsa_indexer_stats"]
                 require(q_stats is not None and q_stats["scan_cache_hits"] >= 1, "QSA_JERK_CACHE", str(q_stats))
+
+                # Full Q5 zero-retrain drop-in check (Block-4 D4+H64 + Hadamard Fix A 0-ULP + Pre-RoPE D3-EMA)
+                rt_q5 = SiliQwen4Runtime.from_archive(
+                    arch_p,
+                    verdict_path=verd_p,
+                    device="cpu",
+                    deterministic_fix_a=True,
+                    enable_sililoop=False,
+                    qsa_indexer_cfg=QSAIndexerConfig.q5_dropin_d4(hard_topk_blocks=2, d3_norm_kappa=5.0),
+                )
+                gen_q5_1 = rt_q5.generate_greedy([1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45], max_new_tokens=6, nvfp4_kv=True)
+                gen_q5_2 = rt_q5.generate_greedy([1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45], max_new_tokens=6, nvfp4_kv=True)
+                require(
+                    gen_q5_1["step_logits_sha256"] == gen_q5_2["step_logits_sha256"],
+                    "QSA_Q5_DET_DRIFT",
+                    "Q5 Block-4 QSA decode not bit-identical",
+                )
+                q5_stats = gen_q5_1["qsa_indexer_stats"]
+                require(
+                    q5_stats is not None and q5_stats["q5_block4"] is True and q5_stats["blocks_compressed"] >= 3,
+                    "QSA_Q5_BLOCK4",
+                    str(q5_stats),
+                )
+                # Verify Fix A Hadamard-domain 0-ULP invariance across split-K & head-order permutations
+                gq_gen = torch.Generator().manual_seed(777)
+                qh_t = torch.randn(4, 32, generator=gq_gen, dtype=torch.float32)
+                kb_t = torch.randn(12, 32, generator=gq_gen, dtype=torch.float32)
+                i64_a, f32_a, tk_a = qsa_fix_a_hadamard_scores_torch(qh_t, kb_t, k_topk=4, n_splits=1)
+                i64_b, f32_b, tk_b = qsa_fix_a_hadamard_scores_torch(
+                    qh_t, kb_t, k_topk=4, n_splits=4, split_order=(3, 1, 0, 2), head_order=(2, 0, 3, 1)
+                )
+                require(bool(torch.equal(i64_a, i64_b)) and bool(torch.equal(f32_a, f32_b)) and tk_a == tk_b, "QSA_Q5_SPLITK_ULP", "0-ULP split-K drift")
                 qsa_opt_check = {
                     "tested": True,
                     "key_mode": q_stats["key_mode"],
                     "scan_refreshes": q_stats["scan_refreshes"],
                     "scan_cache_hits": q_stats["scan_cache_hits"],
                     "det_0ulp_parity": True,
+                    "q5_block4_tested": True,
+                    "q5_blocks_compressed": q5_stats["blocks_compressed"],
+                    "q5_scan_cache_hits": q5_stats["scan_cache_hits"],
+                    "q5_splitk_0ulp_exact": True,
                 }
 
             sku_reports[tag] = {
@@ -1205,7 +1389,11 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None, help="Output directory for --pack-hf")
     parser.add_argument("--sku", type=str, default=PRIMARY_FLAGSHIP_SKU, choices=("B1", "B2", "B2-Max"), help="Target 8 GiB SKU (default: B2 primary flagship)")
     parser.add_argument("--ple-layout", type=str, default=PLE_LAYOUT_SHARDED, choices=PLE_VALID_LAYOUTS, help="PLE layout hook")
-    parser.add_argument("--ple-codec", type=str, default="e8_ple_offline", choices=("e8_ple_offline", "d4_4d4_h64", "d4_4d4star_h64"), help="PLE codec hook")
+    parser.add_argument("--ple-codec", type=str, default="e8_ple_offline", choices=("e8_ple_offline", "d4_4d4_h64", "d4_4d4star_h64", "d4_shift256_h64"), help="PLE codec hook")
+    parser.add_argument("--ple-mode", type=int, default=PLE_MODE_FULLRANK_GL_ZIPF, choices=PLE_VALID_MODES, help="SLQW4PLE mode (0=fullrank, 1=lowrank, 2=centroid-residual)")
+    parser.add_argument("--ple-mxfp8-proj", action="store_true", help="Protect ple.key_proj/value_proj at MXFP8 8.25 bpw (+10.31 MiB)")
+    parser.add_argument("--ple-diagnostic-json", type=Path, default=None, help="Optional real_qwen4_ple_diagnostic.json from Step-1 Brev probe")
+    parser.add_argument("--qsa-indexer-mode", type=str, default="q5_d4_h64", choices=("fp8", "d4_h64", "e8_h64", "q5_d4_h64", "q5_e8_h64"), help="QSA indexer runtime mode recorded in archive manifest")
     parser.add_argument("--no-ple-gl-whiten", action="store_true", help="Use diagonal KN*H_d instead of GL(d) SPD whitening on PLE")
     parser.add_argument("--ple-hot-gpu-rows", type=int, default=0, help="Hot Zipf PLE rows pinned to GPU VRAM")
     parser.add_argument("--device", type=str, default="cpu", help="Compute device for --pack-hf (cpu or cuda:0)")
@@ -1234,8 +1422,18 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
             codec_name=args.ple_codec,
             gl_whiten=not args.no_ple_gl_whiten,
             hot_gpu_rows=args.ple_hot_gpu_rows,
+            ple_mode=args.ple_mode,
+            mxfp8_ple_proj=bool(args.ple_mxfp8_proj),
         )
-        res = stream_pack_hf_checkpoint(args.pack_hf, args.out, sku=args.sku, ple_opt=p_opt, device=args.device)
+        res = stream_pack_hf_checkpoint(
+            args.pack_hf,
+            args.out,
+            sku=args.sku,
+            ple_opt=p_opt,
+            ple_diagnostic_json=args.ple_diagnostic_json,
+            qsa_indexer_mode=args.qsa_indexer_mode,
+            device=args.device,
+        )
         out = {k: v for k, v in res.items() if k not in ("verdict", "verify")}
         sys.stdout.write(canonical_json_bytes(out).decode("utf-8") + "\n")
         return 0
