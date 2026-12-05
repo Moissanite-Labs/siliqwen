@@ -106,6 +106,17 @@ __all__ = [
     "SiliquantForCausalLM",
     "SiliquantLinear",
     "SiliquantMXFP8Linear",
+    "PRIMARY_FLAGSHIP_SKU",
+    "SiliQwen4Error",
+    "compute_qwen4_8gb_budget",
+    "verify_slqw4_archive",
+    "Hyst2MoECache256",
+    "QSAIndexerConfig",
+    "QSAIndexerBackend",
+    "SiliLoopV4Config",
+    "SiliQwen4Runtime",
+    "NvmlEnergyMonitorV4",
+    "PLEOptConfig",
 ]
 
 _LAZY_MODELING_EXPORTS = {
@@ -113,6 +124,17 @@ _LAZY_MODELING_EXPORTS = {
     "SiliquantForCausalLM": (".modeling_siliquant", "SiliquantForCausalLM"),
     "SiliquantLinear": (".modeling_siliquant", "SiliquantLinear"),
     "SiliquantMXFP8Linear": (".modeling_siliquant", "SiliquantMXFP8Linear"),
+    "PRIMARY_FLAGSHIP_SKU": (".siliqwen4_codecs", "PRIMARY_FLAGSHIP_SKU"),
+    "SiliQwen4Error": (".siliqwen4_codecs", "SiliQwen4Error"),
+    "compute_qwen4_8gb_budget": (".siliqwen4_codecs", "compute_qwen4_8gb_budget"),
+    "verify_slqw4_archive": (".siliqwen4_codecs", "verify_slqw4_archive"),
+    "Hyst2MoECache256": (".siliqwen4_runtime", "Hyst2MoECache256"),
+    "QSAIndexerConfig": (".siliqwen4_runtime", "QSAIndexerConfig"),
+    "QSAIndexerBackend": (".siliqwen4_runtime", "QSAIndexerBackend"),
+    "SiliLoopV4Config": (".siliqwen4_runtime", "SiliLoopV4Config"),
+    "SiliQwen4Runtime": (".siliqwen4_runtime", "SiliQwen4Runtime"),
+    "NvmlEnergyMonitorV4": (".siliqwen4_runtime", "NvmlEnergyMonitorV4"),
+    "PLEOptConfig": (".siliqwen4_quant_packer", "PLEOptConfig"),
 }
 
 

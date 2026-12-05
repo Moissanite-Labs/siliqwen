@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""$0 CPU-only PyTorch end-to-end mock selftest suite for SiliQwen-4 BANKAI (.slqw v4)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import unittest
+
+sys.dont_write_bytecode = True
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ["HF_HUB_OFFLINE"] = "1"
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from siliqwen.eval_siliqwen4_gates import run_mock_torch_gate_eval  # noqa: E402
+from siliqwen.siliqwen4_codecs import PRIMARY_FLAGSHIP_SKU  # noqa: E402
+from siliqwen.siliqwen4_quant_packer import run_torch_selftest  # noqa: E402
+
+
+class TestSiliQwen4TorchCPU(unittest.TestCase):
+    def test_01_end_to_end_kn_pack_verify_dequant_prompt_loop_qsa(self) -> None:
+        res = run_torch_selftest()
+        self.assertTrue(res["overall_pass"])
+        self.assertEqual(res["primary_flagship_sku"], PRIMARY_FLAGSHIP_SKU)
+        self.assertLess(res["kn_delta_f0"], 1e-12)
+        self.assertTrue(res["detreduce_torch_perm_exact"])
+        for tag in ("b2_pro", "b1_pure", "b2_max", "b2_ple_opt"):
+            self.assertIn(tag, res["skus"])
+            entry = res["skus"][tag]
+            self.assertEqual(entry["max_lattice_rt_err"], 0.0)
+            self.assertEqual(entry["kirchhoff_violations"], 0)
+            self.assertLess(entry["kv_gdn_cache_max_err"], 1e-4)
+        b2 = res["skus"]["b2_pro"]
+        self.assertTrue(b2["sililoop_check"]["tested"])
+        self.assertEqual(b2["sililoop_check"]["qsa_kv_len_exact"], 6)
+        self.assertTrue(b2["sililoop_check"]["atomic_nan_rejected"])
+        self.assertTrue(b2["qsa_indexer_opt_check"]["tested"])
+        self.assertTrue(b2["qsa_indexer_opt_check"]["det_0ulp_parity"])
+        self.assertGreaterEqual(b2["qsa_indexer_opt_check"]["scan_cache_hits"], 1)
+
+    def test_02_fail_closed_gate_eval_and_staging_receipt_rederivation(self) -> None:
+        res = run_mock_torch_gate_eval()
+        self.assertTrue(res["overall_pass"])
+        self.assertEqual(res["primary_flagship_sku"], "B2")
+        self.assertLess(res["kn_delta_f0"], 1e-12)
+        for sku in ("B2", "B1", "B2-Max"):
+            self.assertIn(sku, res["skus"])
+            self.assertTrue(res["skus"][sku]["overall_pass"])
+            self.assertEqual(res["skus"][sku]["status"], "PROMOTE")
+            self.assertTrue(res["skus"][sku]["detreduce_3x_exact"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
