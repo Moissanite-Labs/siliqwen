@@ -348,7 +348,7 @@ def run_mock_torch_gate_eval() -> dict[str, Any]:
                 s_dir,
                 sku=sku,
                 kn_info=kn_info,
-                ple_opt=PLEOptConfig(layout=PLE_LAYOUT_SHARDED, codec_name="e8_ple_offline", gl_whiten=True),
+                ple_opt=PLEOptConfig(layout=PLE_LAYOUT_SHARDED, codec_name="e8_ple_offline", gl_whiten=True, mxfp8_ple_proj=True),
                 tokens_processed=int(prompt_eval.numel()),
             )
             arch_p = Path(pack_out["archive_path"])

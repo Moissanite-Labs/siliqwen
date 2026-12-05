@@ -144,7 +144,7 @@ class PLEOptConfig:
     gl_whiten: bool = True
     hot_gpu_rows: int = 0
     ple_mode: int = PLE_MODE_FULLRANK_GL_ZIPF
-    mxfp8_ple_proj: bool = False
+    mxfp8_ple_proj: bool = True
     num_centroids: int = 0
     gpu_hot_bi_slots: int = 0
     gpu_hot_tri_slots: int = 0
@@ -163,6 +163,12 @@ class PLEOptConfig:
         require(self.ple_mode in PLE_VALID_MODES, "PLE_BAD_MODE", f"unsupported ple_mode={self.ple_mode}")
         require_exact_int(self.num_centroids, "PLE_N_CENT", "num_centroids")
         require(0 <= self.num_centroids < 65536, "PLE_N_CENT", "num_centroids must be in 0..65535")
+        if self.gl_whiten:
+            require(
+                self.mxfp8_ple_proj is True,
+                "PLE_GL_REQUIRES_MXFP8_PROJ",
+                "GL(d)^H whitening requires mxfp8_ple_proj=True to protect ple.key_proj/value_proj",
+            )
 
     @property
     def codec_id(self) -> int:
@@ -355,7 +361,7 @@ def apply_qwen4_posttrain_kn_torch(
                 state_dict[op_key] = op.to(state_dict[op_key].dtype)
                 dofs_g_diag += int(d.numel())
 
-            # 6. Offline Non-Abelian PLE Gauge G_PLE = GL(d_ple)^H (folds M_h^{-T} into key_proj & value_proj!)
+            # 6. Offline Non-Abelian PLE Gauge G_PLE = GL(d_ple)^H (streaming over shards: 0.6 GiB peak vs 152 GiB!)
             kp_key = f"{p_pfx}.ple.key_proj.weight"
             vp_ple_key = f"{p_pfx}.ple.value_proj.weight"
             if kp_key in state_dict and vp_ple_key in state_dict:
@@ -364,67 +370,98 @@ def apply_qwen4_posttrain_kn_torch(
                     for s in range(cfg.ple_shards)
                 ]
                 if all(sk in state_dict for sk in shard_keys):
-                    # Concatenate shards strictly on CPU in float64 for exact gauge fold
-                    orig_dtypes = [state_dict[sk].dtype for sk in shard_keys]
-                    orig_devs = [state_dict[sk].device for sk in shard_keys]
-                    shard_lens = [int(state_dict[sk].shape[0]) for sk in shard_keys]
-                    full_ple = torch.cat([state_dict[sk].to(device="cpu", dtype=torch.float64) for sk in shard_keys], dim=0)
                     w_k = state_dict[kp_key].to(device="cpu", dtype=torch.float64)       # [4*H, ple_embed_dim]
                     w_v = state_dict[vp_ple_key].to(device="cpu", dtype=torch.float64)   # [H, ple_embed_dim]
                     hd_p = cfg.ple_head_dim
                     h_orth = _hadamard_matrix_torch(hd_p, device="cpu")
-                    offsets = state_dict[f"{p_pfx}.ple.ple_embedding.ngram_heads_offsets"].to("cpu").tolist()
-                    vsizes = state_dict[f"{p_pfx}.ple.ple_embedding.ngram_heads_vocab_sizes"].to("cpu").tolist()
+                    offsets = [int(x) for x in state_dict[f"{p_pfx}.ple.ple_embedding.ngram_heads_offsets"].to("cpu").tolist()]
+                    vsizes = [int(x) for x in state_dict[f"{p_pfx}.ple.ple_embedding.ngram_heads_vocab_sizes"].to("cpu").tolist()]
 
-                    energy_before += float((full_ple ** 2).sum().item() + (w_k ** 2).sum().item() + (w_v ** 2).sum().item())
+                    # Pass 1: stream shards one by one to accumulate exact per-head Gram / column norms
+                    gram_e_sum = [torch.zeros((hd_p, hd_p), dtype=torch.float64) for _ in range(cfg.ple_num_heads)]
+                    col_sq_sum = [torch.zeros((hd_p,), dtype=torch.float64) for _ in range(cfg.ple_num_heads)]
+                    head_rows = [0] * cfg.ple_num_heads
+                    energy_before += float((w_k ** 2).sum().item() + (w_v ** 2).sum().item())
+                    cur_row = 0
+                    for sk in shard_keys:
+                        sh_f64 = state_dict[sk].to(device="cpu", dtype=torch.float64)
+                        s_len = int(sh_f64.shape[0])
+                        s_lo = cur_row
+                        s_hi = cur_row + s_len
+                        energy_before += float((sh_f64 * sh_f64).sum().item())
+                        for h_i in range(cfg.ple_num_heads):
+                            ov_lo = max(s_lo, offsets[h_i])
+                            ov_hi = min(s_hi, offsets[h_i] + vsizes[h_i])
+                            if ov_hi > ov_lo:
+                                sub = sh_f64[ov_lo - s_lo : ov_hi - s_lo, :]
+                                if ple_gl_whiten:
+                                    gram_e_sum[h_i] += sub.t() @ sub
+                                else:
+                                    col_sq_sum[h_i] += (sub * sub).sum(dim=0)
+                                head_rows[h_i] += ov_hi - ov_lo
+                        cur_row = s_hi
+                        del sh_f64
+
+                    # Compute exact invertible M_h and M_h^{-1} per head (d_ple x d_ple)
+                    m_mats: list[Any] = []
                     for h_i in range(cfg.ple_num_heads):
-                        r0 = int(offsets[h_i])
-                        r1 = r0 + int(vsizes[h_i])
                         c0 = h_i * hd_p
                         c1 = c0 + hd_p
-                        e_h = full_ple[r0:r1, :]  # [V_h, d]
                         wk_h = w_k[:, c0:c1]      # [4*H, d]
                         wv_h = w_v[:, c0:c1]      # [H, d]
-                        # Compute exact invertible M_h in GL(d): either SPD whitener * H_d or diag KN * H_d
                         if ple_gl_whiten:
-                            gram_e = (e_h.t() @ e_h) / max(float(e_h.shape[0]), 1.0)
+                            gram_e = gram_e_sum[h_i] / max(float(head_rows[h_i]), 1.0)
                             gram_w = (wk_h.t() @ wk_h + wv_h.t() @ wv_h) / max(float(wk_h.shape[0] + wv_h.shape[0]), 1.0)
-                            evals_e, vecs_e = torch.linalg.eigh(gram_e)
+                            evals_e, vecs_e = torch.linalg.eigh(0.5 * (gram_e + gram_e.t()))
                             vmax_e = max(float(evals_e.max().item()), 1e-12)
                             s_e = evals_e.clamp_min(1e-4 * vmax_e)
-                            # Balanced SPD whitening G_e^{-1/4} * G_w^{1/4} (symmetric, well-conditioned, invertible)
                             inv_e_q = vecs_e @ torch.diag(s_e.pow(-0.25)) @ vecs_e.t()
-                            evals_w, vecs_w = torch.linalg.eigh(gram_w)
+                            evals_w, vecs_w = torch.linalg.eigh(0.5 * (gram_w + gram_w.t()))
                             vmax_w = max(float(evals_w.max().item()), 1e-12)
                             s_w = evals_w.clamp_min(1e-4 * vmax_w)
                             w_q = vecs_w @ torch.diag(s_w.pow(0.25)) @ vecs_w.t()
-                            # Right-multiply embeddings by M_h = inv_e_q @ w_q @ H_d
-                            m_h = (inv_e_q @ w_q) @ h_orth
-                            # Exact inverse M_h^{-1} = H_d @ w_q^{-1} @ e_q
-                            e_q = vecs_e @ torch.diag(s_e.pow(0.25)) @ vecs_e.t()
-                            inv_w_q = vecs_w @ torch.diag(s_w.pow(-0.25)) @ vecs_w.t()
-                            m_inv = h_orth @ (inv_w_q @ e_q)
+                            m_raw = inv_e_q @ w_q
+                            # Clamp condition number kappa(M_h) <= 8.0 while preserving exact invertibility
+                            u_m, sv_m, vh_m = torch.linalg.svd(m_raw, full_matrices=False)
+                            sv_gm = float(torch.exp(torch.log(sv_m.clamp_min(1e-12)).mean()).item())
+                            sv_c = (sv_m / max(sv_gm, 1e-12)).clamp(min=1.0 / math.sqrt(8.0), max=math.sqrt(8.0))
+                            sv_c = sv_c / float(torch.exp(torch.log(sv_c).mean()).item())
+                            m_h = (u_m * sv_c.unsqueeze(0)) @ vh_m @ h_orth
+                            m_inv = h_orth.t() @ vh_m.t() @ ((1.0 / sv_c).unsqueeze(1) * u_m.t())
                         else:
-                            n1 = torch.linalg.vector_norm(e_h, dim=0)
+                            n1 = torch.sqrt(col_sq_sum[h_i].clamp_min(0.0))
                             n2 = torch.sqrt((wk_h ** 2).sum(dim=0) + (wv_h ** 2).sum(dim=0))
                             d_h = _safe_diag_scale(n1, n2)
                             m_h = torch.diag(d_h) @ h_orth
                             m_inv = h_orth @ torch.diag(1.0 / d_h)
 
-                        # Exact gauge transform: E_new = E_h @ M_h; W_new = W_h @ M_h^{-T}
-                        # Verify: E_new @ W_new^T = E_h @ M_h @ M_h^{-1} @ W_h^T = E_h @ W_h^T!
-                        full_ple[r0:r1, :] = e_h @ m_h
                         w_k[:, c0:c1] = wk_h @ m_inv.t()
                         w_v[:, c0:c1] = wv_h @ m_inv.t()
+                        m_mats.append(m_h)
                         dofs_g_ple += hd_p * hd_p
 
-                    energy_after += float((full_ple ** 2).sum().item() + (w_k ** 2).sum().item() + (w_v ** 2).sum().item())
-                    # Split back into shards
-                    cur = 0
-                    for s_i, sk in enumerate(shard_keys):
-                        ln = shard_lens[s_i]
-                        state_dict[sk] = full_ple[cur : cur + ln, :].to(device=orig_devs[s_i], dtype=orig_dtypes[s_i])
-                        cur += ln
+                    # Pass 2: stream-transform each PLE shard in place
+                    cur_row = 0
+                    for sk in shard_keys:
+                        orig_dt = state_dict[sk].dtype
+                        orig_dev = state_dict[sk].device
+                        sh_f64 = state_dict[sk].to(device="cpu", dtype=torch.float64)
+                        s_len = int(sh_f64.shape[0])
+                        s_lo = cur_row
+                        s_hi = cur_row + s_len
+                        for h_i in range(cfg.ple_num_heads):
+                            ov_lo = max(s_lo, offsets[h_i])
+                            ov_hi = min(s_hi, offsets[h_i] + vsizes[h_i])
+                            if ov_hi > ov_lo:
+                                a0 = ov_lo - s_lo
+                                a1 = ov_hi - s_lo
+                                sh_f64[a0:a1, :] = sh_f64[a0:a1, :] @ m_mats[h_i]
+                        energy_after += float((sh_f64 * sh_f64).sum().item())
+                        state_dict[sk] = sh_f64.to(device=orig_dev, dtype=orig_dt)
+                        cur_row = s_hi
+                        del sh_f64
+
+                    energy_after += float((w_k ** 2).sum().item() + (w_v ** 2).sum().item())
                     state_dict[kp_key] = w_k.to(device=state_dict[kp_key].device, dtype=state_dict[kp_key].dtype)
                     state_dict[vp_ple_key] = w_v.to(device=state_dict[vp_ple_key].device, dtype=state_dict[vp_ple_key].dtype)
 
@@ -821,7 +858,7 @@ def stream_pack_hf_checkpoint(
         ple_layer_idx=1,
         ple_num_heads=16,
         ple_head_dim=128,
-        ple_vocab_per_head=10000224 // 16,
+        ple_vocab_per_head=10000224,
         ple_shards=int(tcfg.get("split_ngram_parts", 128)),
         ple_conv_kernel_size=int(tcfg.get("ple_conv_kernel_size", 4)),
     )

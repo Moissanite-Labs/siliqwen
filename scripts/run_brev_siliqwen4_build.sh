@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Turnkey 1-Pass Brev sm_120 (95 GiB VRAM, 128 GiB RAM) Cloud Build & Fail-Safe Teardown Script
 # Primary Flagship SKU: B2 Pro (2.125 bpw D4/4D4+H64, 184/256 hot GPU + 72 pinned RAM, K=1 LoRA default,
-# SLQW4PLE MXFP8 proj + 160 MiB GPU cache, Q5 Block-4 D4+H64 85 B/tok QSA indexer -> 128K in 8 GiB VRAM)
+# SLQW4PLE MXFP8 proj + 29.00 MiB GPU cache [39.31 MiB total], Q5 Block-4 D4+H64 85 B/tok QSA indexer -> combined 128K in 8 GiB VRAM)
 # Step 1 on Brev runs diagnose_real_qwen4_ple.py (~60s) on real layers.1.ple & embed_tokens before packing.
 # Safety: Default mode is --dry-run (0 cloud spend). Live execution requires --execute-cloud --confirm-spend-under-10usd.
 set -euo pipefail
@@ -166,13 +166,13 @@ command -v brev >/dev/null 2>&1 || { echo "ERROR: brev CLI not found in PATH" >&
 
 cleanup() {
   echo "=== [Teardown] Destroying Brev instance ${INSTANCE_NAME} ==="
-  brev delete "${INSTANCE_NAME}" --yes || true
-  brev ls --all || true
+  brev delete "${INSTANCE_NAME}" || true
+  brev ls || true
 }
 trap cleanup EXIT
 
-echo "=== [Stage 1] Provisioning ${INSTANCE_NAME} (${INSTANCE_TYPE}, disk=${DISK_GB}GB) ==="
-brev create "${INSTANCE_NAME}" --type "${INSTANCE_TYPE}" --disk "${DISK_GB}"
+echo "=== [Stage 1] Provisioning ${INSTANCE_NAME} (${INSTANCE_TYPE}) ==="
+brev create "${INSTANCE_NAME}" --type "${INSTANCE_TYPE}" --timeout 600
 
 echo "=== [Stage 2] Copying clean source bundle (0 secrets, 0 weights) ==="
 brev exec "${INSTANCE_NAME}" "mkdir -p /workspace/siliqwen_src/scripts /workspace/out_bundle /workspace/out_receipts"

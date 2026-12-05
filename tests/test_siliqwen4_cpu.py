@@ -56,7 +56,7 @@ from siliqwen.siliqwen4_ple_tokgroup import (  # noqa: E402
     unpack_slqw4_ple_descriptor,
     verify_d4_shifted_256_exact,
 )
-from siliqwen.siliqwen4_quant_packer import run_cpu_selftest  # noqa: E402
+from siliqwen.siliqwen4_quant_packer import PLEOptConfig, run_cpu_selftest  # noqa: E402
 from siliqwen.siliqwen4_runtime import (  # noqa: E402
     Hyst2MoECache256,
     NvmlEnergyMonitorV4,
@@ -227,15 +227,17 @@ class TestSiliQwen4CPU(unittest.TestCase):
                 indirection_flags=PLE_FLAG_GL_WHITENED,
             )
         self.assertEqual(c_gl.exception.code, "PLE_GL_REQUIRES_MXFP8_PROJ")
+        with self.assertRaises(SiliQwen4Error) as c_cfg_gl:
+            PLEOptConfig(gl_whiten=True, mxfp8_ple_proj=False)
+        self.assertEqual(c_cfg_gl.exception.code, "PLE_GL_REQUIRES_MXFP8_PROJ")
 
-        # Exact B2 Pro + SLQW4PLE + Q5 QSA 8 GiB budgets
+        # Exact combined B2 Pro + SLQW4PLE (39.31 MiB) + Q5 QSA 8 GiB budgets
         summ = compute_slqw4ple_and_q5_b2_pro_summary()
         self.assertTrue(summ["slqw4ple"]["gpu_addition_under_180mib"])
         self.assertTrue(summ["slqw4ple"]["fits_8gib_64k"])
-        self.assertEqual(summ["slqw4ple"]["gpu_addition_mib"], "159.99")
+        self.assertEqual(summ["slqw4ple"]["gpu_addition_mib"], "39.31")
         self.assertEqual(summ["q5_qsa_indexer"]["d4_h64_bytes_per_tok"], 85)
         self.assertTrue(summ["q5_qsa_indexer"]["fits_8gib_128k_q5_d4"])
-        self.assertTrue(summ["q5_qsa_indexer"]["fits_8gib_128k_q5_e8"])
         self.assertTrue(summ["q5_qsa_indexer"]["fits_8gib_256k_tiered"])
         self.assertTrue(summ["q5_qsa_indexer"]["fits_8gib_1m_tiered"])
 

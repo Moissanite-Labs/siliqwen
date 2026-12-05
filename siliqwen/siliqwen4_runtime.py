@@ -1710,16 +1710,21 @@ def build_qwen4_text_model(cfg: Qwen4ArchConfig, *, dtype: Any = None) -> Any:
                 else torch.zeros(b, 1, dtype=torch.int64)
             )
             prev_ids = torch.cat((first_prev, ids_cpu[:, :-1]), dim=1)
-            full_table = torch.cat(
-                [self.ngram_embedding[f"shard_{i}"].weight.to(device="cpu") for i in range(cfg.ple_shards)],
-                dim=0,
-            )
+            rows_per_shard = int(self.ngram_embedding["shard_0"].weight.shape[0])
             head_outs: list[Any] = []
             for h in range(cfg.ple_num_heads):
                 off = int(self.ngram_heads_offsets[h].item())
                 vsz = int(self.ngram_heads_vocab_sizes[h].item())
                 hashed = ((ids_cpu * m0 + prev_ids * m1 + (h + 1) * 1000003) & 0x7FFFFFFF) % vsz
-                head_outs.append(full_table[off + hashed])
+                global_idx = off + hashed
+                flat_g = global_idx.reshape(-1)
+                sh_i = flat_g // rows_per_shard
+                loc_i = flat_g - sh_i * rows_per_shard
+                h_out = torch.empty((flat_g.numel(), cfg.ple_head_dim), dtype=self.ngram_embedding["shard_0"].weight.dtype)
+                for s_k in torch.unique(sh_i).tolist():
+                    m_s = sh_i == s_k
+                    h_out[m_s] = self.ngram_embedding[f"shard_{int(s_k)}"].weight.to(device="cpu")[loc_i[m_s]]
+                head_outs.append(h_out.reshape(b, s, cfg.ple_head_dim))
             return torch.cat(head_outs, dim=-1).to(device=input_ids.device)
 
     class PLEModule(nn.Module):
@@ -2152,7 +2157,8 @@ class SiliQwen4Runtime:
         manifest = vinfo["manifest"]
         hdr = vinfo["header"]
         cfg = Qwen4ArchConfig.from_int_dict(manifest["architecture"])
-        model = build_qwen4_text_model(cfg, dtype=torch.float32)
+        with torch.device("meta"):
+            model = build_qwen4_text_model(cfg, dtype=torch.float32)
 
         # Read and dequantize every tensor strictly via O_RDONLY|O_NOFOLLOW|O_NONBLOCK fd
         state_dict: dict[str, Any] = {}
@@ -2170,8 +2176,8 @@ class SiliQwen4Runtime:
         finally:
             os.close(fd)
 
-        # Load with strict=True (zero missing or unexpected keys!)
-        model.load_state_dict(state_dict, strict=True)
+        # Load with strict=True, assign=True (zero duplicate meta allocation & zero missing keys!)
+        model.load_state_dict(state_dict, strict=True, assign=True)
         model.eval()
         if device != "cpu" and torch.cuda.is_available():
             peak_b = int(torch.cuda.max_memory_allocated())

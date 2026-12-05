@@ -82,19 +82,19 @@ QSA_Q5_E8_H64_IDX_BYTES_PER_TOK = 165       # 10 * 66 B / 4 tokens
 QSA_Q5_ROLLING_TAIL_BYTES = 7680            # 3 tokens * 10 layers * 128 dim * 2 B BF16
 QSA_Q5_TIERED_HOT_KV_BYTES = 2051 * NVFP4_MAIN_KV_BYTES_PER_TOK  # 11,813,760 B = 11.27 MiB
 
-# Exact SLQW4PLE GPU hot-cache & MXFP8 projection delta constants (<180 MiB cap)
-SLQW4PLE_GPU_CENTROIDS_COUNT = 16384
+# Exact SLQW4PLE GPU hot-cache & MXFP8 projection delta constants (<=40 MiB cap so combined + Q5-D4 @ 128K fits 8 GiB!)
+SLQW4PLE_GPU_CENTROIDS_COUNT = 8192
 SLQW4PLE_GPU_CENTROID_ROW_BYTES = 1056      # 2048 dim @ E8 4.125 bpw
-SLQW4PLE_GPU_HOT_ROWS_COUNT = 256700
+SLQW4PLE_GPU_HOT_ROWS_COUNT = 40000
 SLQW4PLE_GPU_HOT_ROW_BYTES = 544            # 2048 dim @ shifted D4 2.125 bpw
 SLQW4PLE_GPU_CACHE_BYTES = (
     SLQW4PLE_GPU_CENTROIDS_COUNT * SLQW4PLE_GPU_CENTROID_ROW_BYTES
     + SLQW4PLE_GPU_HOT_ROWS_COUNT * SLQW4PLE_GPU_HOT_ROW_BYTES
-)  # 156,946,304 B = 149.68 MiB
+)  # 30,410,752 B = 29.00 MiB
 SLQW4PLE_MXFP8_PROJ_DELTA_BYTES = (
     quant_bytes_exact(QWEN4_GROUP_PARAMS["ple_overhead_mat"], CODEC_RATES_BPW[CODEC_MXFP8_G32])
     - quant_bytes_exact(QWEN4_GROUP_PARAMS["ple_overhead_mat"], CODEC_RATES_BPW[CODEC_E8_H64])
-)  # 10,813,440 B = 10.3125 MiB
+)  # 10,813,440 B = 10.3125 MiB (total gpu_addition = 41,224,192 B = 39.31 MiB)
 
 # Full 160,003,584-row PLE compressed footprints (65,536 centroids + 2 B/group cluster map)
 QWEN4_PLE_TOTAL_ROWS = 160_003_584
@@ -461,15 +461,15 @@ def compute_slqw4ple_and_q5_b2_pro_summary() -> dict[str, Any]:
     host_ram_tier20 = non_ple_ram + SLQW4PLE_TIER20_PLE_BYTES
     host_ram_tier15 = non_ple_ram + SLQW4PLE_TIER15_PLE_BYTES
 
-    # 2. Q5 QSA Indexer (D4+H64 85 B/t + 7,680 B tail) on B2 Pro @ 128K (100% VRAM!)
+    # 2. Combined SLQW4PLE (39.31 MiB GPU cache+MXFP8 proj) + Q5 QSA Indexer on B2 Pro @ 128K (100% VRAM!)
     q5_d4_bpt = NVFP4_MAIN_KV_BYTES_PER_TOK + QSA_Q5_D4_H64_IDX_BYTES_PER_TOK  # 5,845 B/tok
-    vram_128k_q5_d4 = fixed_vram_overhead + 131072 * q5_d4_bpt + QSA_Q5_ROLLING_TAIL_BYTES
+    vram_128k_q5_d4 = fixed_vram_overhead + gpu_addition_bytes + 131072 * q5_d4_bpt + QSA_Q5_ROLLING_TAIL_BYTES
     q5_e8_bpt = NVFP4_MAIN_KV_BYTES_PER_TOK + QSA_Q5_E8_H64_IDX_BYTES_PER_TOK  # 5,925 B/tok
-    vram_128k_q5_e8 = fixed_vram_overhead + 131072 * q5_e8_bpt + QSA_Q5_ROLLING_TAIL_BYTES
+    vram_128k_q5_e8 = fixed_vram_overhead + gpu_addition_bytes + 131072 * q5_e8_bpt + QSA_Q5_ROLLING_TAIL_BYTES
 
-    # 3. Q5 QSA Tiered Host-KV @ 256K & 1M (100% VRAM D4 Indexer + 11.27 MiB hot KV staging)
-    vram_256k_tiered = fixed_vram_overhead + 262144 * QSA_Q5_D4_H64_IDX_BYTES_PER_TOK + QSA_Q5_ROLLING_TAIL_BYTES + QSA_Q5_TIERED_HOT_KV_BYTES
-    vram_1m_tiered = fixed_vram_overhead + 1048576 * QSA_Q5_D4_H64_IDX_BYTES_PER_TOK + QSA_Q5_ROLLING_TAIL_BYTES + QSA_Q5_TIERED_HOT_KV_BYTES
+    # 3. Combined SLQW4PLE + Q5 QSA Tiered Host-KV @ 256K & 1M (100% VRAM D4 Indexer + 11.27 MiB hot KV staging)
+    vram_256k_tiered = fixed_vram_overhead + gpu_addition_bytes + 262144 * QSA_Q5_D4_H64_IDX_BYTES_PER_TOK + QSA_Q5_ROLLING_TAIL_BYTES + QSA_Q5_TIERED_HOT_KV_BYTES
+    vram_1m_tiered = fixed_vram_overhead + gpu_addition_bytes + 1048576 * QSA_Q5_D4_H64_IDX_BYTES_PER_TOK + QSA_Q5_ROLLING_TAIL_BYTES + QSA_Q5_TIERED_HOT_KV_BYTES
 
     return {
         "slqw4ple": {
