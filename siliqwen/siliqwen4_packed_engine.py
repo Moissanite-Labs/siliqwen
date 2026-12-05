@@ -195,16 +195,23 @@ class FastCodecDequant:
         if codec_id in (CODEC_E8_H64, CODEC_E8_PLE_OFFLINE):
             n_grp = n_el // 64
             g = raw_u8.reshape(n_grp, 33)
-            sc = self.fp8_lut_f32[g[:, 0].to(torch.int64)].unsqueeze(-1)
-            nb = g[:, 1:].reshape(n_grp, 8, 4)
-            nibs = torch.stack((nb & 15, (nb >> 4) & 15), dim=-1).reshape(n_grp, 8, 8).to(torch.float64)
-            c_mod = torch.matmul(nibs, self.e8_b_f64)
-            q = _decode_e8_torch((c_mod - self.e8_shift_f64) / 16.0)
-            c_dec = c_mod - 16.0 * q
-            dec_rot = (c_dec - self.e8_shift_f64).to(torch.float32).reshape(n_grp, 64) * sc
-            if codec_id == CODEC_E8_H64:
-                dec_rot = dec_rot @ self.h64_f32
-            return dec_rot.reshape(shape_t).to(dt)
+            out_flat = torch.empty((n_grp, 64), dtype=dt, device=self.device)
+            cg = 16384  # 1M elements per chunk -> ~48 MiB FP64 scratch instead of 32 GiB!
+            for g0 in range(0, n_grp, cg):
+                g1 = min(n_grp, g0 + cg)
+                gc_s = g[g0:g1]
+                ng = g1 - g0
+                sc = self.fp8_lut_f32[gc_s[:, 0].to(torch.int64)].unsqueeze(-1)
+                nb = gc_s[:, 1:].reshape(ng, 8, 4)
+                nibs = torch.stack((nb & 15, (nb >> 4) & 15), dim=-1).reshape(ng, 8, 8).to(torch.float64)
+                c_mod = torch.matmul(nibs, self.e8_b_f64)
+                q = _decode_e8_torch((c_mod - self.e8_shift_f64) / 16.0)
+                c_dec = c_mod - 16.0 * q
+                dec_rot = (c_dec - self.e8_shift_f64).to(torch.float32).reshape(ng, 64) * sc
+                if codec_id == CODEC_E8_H64:
+                    dec_rot = dec_rot @ self.h64_f32
+                out_flat[g0:g1] = dec_rot.to(dt)
+            return out_flat.reshape(shape_t)
 
         raise ValueError(f"unsupported codec_id={codec_id}")
 
@@ -635,17 +642,33 @@ class SiliQwen4PackedEngine:
             self.lora_adapters[target] = (a_t, b_t, sc)
 
     def _linear_packed(self, x: Any, weight_name: str) -> Any:
+        import torch
         import torch.nn.functional as F
 
+        x_c = x.to(self.compute_dtype)
         if weight_name in self.gpu_packed:
             raw_u8, cid, shape = self.gpu_packed[weight_name]
-            w = self.deq.dequant_u8(raw_u8, cid, shape, out_dtype=self.compute_dtype)
+            # Stream large 2D matrices (e.g. lm_head [248320, 2048] = 1 GiB BF16) in 8192-row tiles -> <48 MiB VRAM!
+            if len(shape) == 2 and shape[0] > 16384:
+                out_f, in_f = shape
+                bpr = expected_packed_bytes([in_f], cid)
+                tile = 8192
+                out = torch.empty((*x_c.shape[:-1], out_f), dtype=self.compute_dtype, device=self.device)
+                for r0 in range(0, out_f, tile):
+                    r1 = min(out_f, r0 + tile)
+                    w_sub = self.deq.dequant_u8(raw_u8[r0 * bpr : r1 * bpr], cid, (r1 - r0, in_f), out_dtype=self.compute_dtype)
+                    out[..., r0:r1] = F.linear(x_c, w_sub)
+                    del w_sub
+            else:
+                w = self.deq.dequant_u8(raw_u8, cid, shape, out_dtype=self.compute_dtype)
+                out = F.linear(x_c, w)
+                del w
         else:
             w = self.gpu_dense_small[weight_name].to(self.compute_dtype)
-        out = F.linear(x.to(self.compute_dtype), w)
+            out = F.linear(x_c, w)
         if weight_name in self.lora_adapters:
             a_t, b_t, sc = self.lora_adapters[weight_name]
-            out = out + (F.linear(F.linear(x.to(self.compute_dtype), a_t), b_t) * sc)
+            out = out + (F.linear(F.linear(x_c, a_t), b_t) * sc)
         return out
 
     def _lookup_embed_mmap(self, input_ids: Any) -> Any:

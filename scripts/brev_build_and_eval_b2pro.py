@@ -985,6 +985,7 @@ def run_full_pipeline(
     l0_gu = state_dict["model.language_model.layers.0.mlp.experts.gate_up_proj"]
     _, _, sq_l0_d4, _ = pack_tensor_torch(l0_gu[:16], CODEC_D4_4D4_H64, return_dq=False, work_dtype="float32")
     _, _, sq_l0_sh, _ = pack_tensor_torch(l0_gu[:16], CODEC_D4_SHIFT256_H64, return_dq=False, work_dtype="float32")
+    del l0_gu
     routed_codec_id = CODEC_D4_SHIFT256_H64 if sq_l0_sh >= sq_l0_d4 else CODEC_D4_4D4_H64
     _log(
         f"Routed MoE 2.125 bpw A/B (L0 16E): D4_4D4={sq_l0_d4:.3f} dB vs D4_SHIFT256={sq_l0_sh:.3f} dB "
