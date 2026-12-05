@@ -76,6 +76,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--lora-name", type=str, default="lora_k1_recovery.safetensors")
     ap.add_argument("--out-json", type=Path, required=True)
     ap.add_argument("--max-new-tokens", type=int, default=32)
+    ap.add_argument("--det-tokens", type=int, default=6)
     ap.add_argument("--max-vram-gib", type=float, default=7.80)
     ap.add_argument("--vram-experts", type=int, default=None)
     args = ap.parse_args(argv)
@@ -104,6 +105,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         verdict_path=(verdict_path if verdict_path.is_file() else None),
     )
     verify_s = round(time.perf_counter() - t_v0, 3)
+    sys.stderr.write(f"[bench] verify_slqw4_archive PASS in {verify_s}s\n")
+    sys.stderr.flush()
 
     tokenizer = Tokenizer.from_file(str(tok_path))
 
@@ -125,6 +128,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     res_load_gib = round(torch.cuda.memory_reserved(dev) / float(GIB), 4)
     meminfo_used_load_gib = round((total_b_load - free_b_load) / float(GIB), 4)
     rss_load = _read_proc_rss_gib()
+    sys.stderr.write(
+        f"[bench] loaded in {load_s}s | alloc={alloc_load_gib}GiB res={res_load_gib}GiB "
+        f"meminfo_used={meminfo_used_load_gib}GiB rss={rss_load['vm_rss_gib']}GiB\n"
+    )
+    sys.stderr.flush()
 
     # Run all benchmark prompts under one continuous 100 Hz NVML energy monitor + per-prompt timings
     prompt_results: list[dict[str, Any]] = []
@@ -158,13 +166,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 total_decode_s += float(res["decode_s"])
                 total_hot += int(res["hot_expert_hits"])
                 total_cold += int(res["cold_expert_fetches"])
+                sys.stderr.write(
+                    f"[bench] prompt={pid} n={res['n_decoded']} "
+                    f"prefill={res['prefill_tok_s']}tok/s decode={res['decode_tok_s']}tok/s "
+                    f"hot={res['hot_hit_rate']}\n"
+                )
+                sys.stderr.flush()
 
         total_gen_tokens = sum(int(r["n_decoded"]) for r in prompt_results)
         nvml_summary = mon.summary(tokens=max(1, total_gen_tokens))
 
-        # 3x repeated greedy decode determinism check on short 6-token sequence
+        # 3x repeated greedy decode determinism check
         det_pids = tokenizer.encode(_format_qwen4_prompt("What is 2 + 2?")).ids
-        det_runs = [eng.generate_greedy(det_pids, max_new_tokens=6, measure_nvml=False) for _ in range(3)]
+        det_runs = [eng.generate_greedy(det_pids, max_new_tokens=args.det_tokens, measure_nvml=False) for _ in range(3)]
+        sys.stderr.write("[bench] 3x determinism complete\n")
+        sys.stderr.flush()
         det_3x_tokens_exact = all(r["new_tokens"] == det_runs[0]["new_tokens"] for r in det_runs[1:])
         det_3x_logits_sha_exact = all(r["step_logits_sha256"] == det_runs[0]["step_logits_sha256"] for r in det_runs[1:])
 
@@ -201,19 +217,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     report = {
         "schema": "siliqwen4_rtx3080_8gb_nvml_bench.v1",
         "hardware": {
-            "gpu_name": gpu_name,
+            "gpu_name": str(gpu_name),
             "gpu_total_vram_gib": round(total_b0 / float(GIB), 4),
             "gpu_initial_free_vram_gib": round(free_b0 / float(GIB), 4),
-            "torch_version": torch.__version__,
+            "torch_version": str(torch.__version__),
             "cuda_version": str(torch.version.cuda),
         },
         "archive": {
-            "filename": args.archive_name,
-            "archive_bytes": vinfo["archive_bytes"],
-            "archive_sha256": vinfo["archive_sha256"],
+            "filename": str(args.archive_name),
+            "archive_bytes": int(vinfo["archive_bytes"]),
+            "archive_sha256": str(vinfo["archive_sha256"]),
             "gpu_payload_gib": round(vinfo["gpu_payload_bytes"] / float(GIB), 4),
             "cpu_payload_gib": round(vinfo["cpu_payload_bytes"] / float(GIB), 4),
-            "vram_experts_loaded": args.vram_experts if args.vram_experts is not None else vinfo["header"]["routed_vram_experts"],
+            "vram_experts_loaded": int(args.vram_experts if args.vram_experts is not None else vinfo["header"]["routed_vram_experts"]),
             "lora_attached": bool(lora_path.is_file()),
         },
         "timing_and_memory": {
