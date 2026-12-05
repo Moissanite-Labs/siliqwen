@@ -12,7 +12,7 @@ Executes all phases in a single bounded GPU session (<$10 hard cap):
            184/72 hot/cold ordering, E8+H64 dense, MXFP8 protected routers/QSA/PLE-proj, optimal
            SLQW4PLE) + zero-shot held-out PPL / top-64 KL / live generation.
   Phase 5: K=1 rank-16 BF16 LoRA KL-distillation recovery on strictly disjoint calibration split
-           + held-out test re-evaluation (kept strictly iff held-out NLL improves).
+           + held-out test re-evaluation (kept strictly iff disjoint validation NLL improves).
   Phase 6: Streaming .slqw v4 write, fail-closed verify_slqw4_archive(), SiliQwen4PackedEngine
            reload smoke test (peak VRAM <= 7.8 GiB), STAGE1_VERDICT.json & SHA256SUMS.
 """
@@ -50,6 +50,8 @@ from siliqwen.siliqwen4_codecs import (  # noqa: E402
     CODEC_ID_TO_NAME,
     CODEC_INT64_RAW,
     CODEC_MXFP8_G32,
+    CONSTANT_RECURRENT_BYTES,
+    CUDA_CTX_OVERHEAD_BYTES,
     ENERGY_DISCLAIMER,
     ENERGY_POWER_STATUS_UNCONTROLLED,
     FLAG_DETREDUCE_FIX_A,
@@ -61,11 +63,13 @@ from siliqwen.siliqwen4_codecs import (  # noqa: E402
     FLAG_PLE_TOKEN_MAJOR_ZIPF,
     FLAG_QSA_Q5_BLOCK4_D4,
     GIB,
+    MIB,
     PLE_LAYOUT_CENTROID_TOKENPAGE,
     PRIMARY_FLAGSHIP_SKU,
     QWEN4_35B_A3B_SPEC,
     RESIDENCY_CPU_PINNED,
     RESIDENCY_GPU,
+    STATIC_SCRATCH_BYTES,
     SafeTensorsPreReader,
     atomic_write_bytes_safe,
     classify_qwen4_tensor,
@@ -1352,6 +1356,53 @@ def run_full_pipeline(
         ple_mxfp8_proj=True,
         routed_codec_id=routed_codec_id,
     )
+    full_budget_q5 = compute_qwen4_8gb_budget(
+        PRIMARY_FLAGSHIP_SKU,
+        ple_codec_id=ple_codec_id,
+        ple_mxfp8_proj=True,
+        qsa_indexer_mode="q5_d4_h64",
+        routed_codec_id=routed_codec_id,
+    )
+    full_budget_q5_cache = compute_qwen4_8gb_budget(
+        PRIMARY_FLAGSHIP_SKU,
+        ple_codec_id=ple_codec_id,
+        ple_mxfp8_proj=False,
+        ple_gpu_cache_bytes=41_224_192,
+        qsa_indexer_mode="q5_d4_h64",
+        routed_codec_id=routed_codec_id,
+    )
+    gpu_payload_delta_b = int(vinfo["gpu_payload_bytes"]) - int(full_budget["gpu_weights_bytes"])
+    gpu_payload_delta_expl = (
+        "35 int64 PLE metadata scalars (ngram_heads_offsets[16], ngram_heads_vocab_sizes[16], "
+        "layer_multipliers[3]) stored at 8 B vs 4 B FP32 estimate = +140 B"
+        if gpu_payload_delta_b == 140
+        else ("mock_small_arch_payload" if is_mock else f"actual_minus_analytical_bytes={gpu_payload_delta_b}")
+    )
+    q5_alloc_32k_b = int(full_budget_q5["vram_total_32k_bytes"]) - CUDA_CTX_OVERHEAD_BYTES
+    q5_alloc_64k_b = int(full_budget_q5["vram_total_64k_bytes"]) - CUDA_CTX_OVERHEAD_BYTES
+    q5_alloc_128k_b = int(full_budget_q5["vram_total_128k_bytes"]) - CUDA_CTX_OVERHEAD_BYTES
+    kv_cache_modes = {
+        "bf16_reference": {
+            "bytes_per_tok_35b": 23040,
+            "practical_8gb_max_ctx_tokens": "16384-24576",
+            "verified_smoke_peak_vram_gib": float(packed_smoke["peak_vram_gib"]),
+        },
+        "packed_q5_default": {
+            "bytes_per_tok_35b": 5845,
+            "main_kv_bytes_per_tok": 5760,
+            "q5_d4_indexer_bytes_per_tok": 85,
+            "rolling_tail_bytes_35b": 7680,
+            "recurrent_plus_scratch_mib": round((CONSTANT_RECURRENT_BYTES + STATIC_SCRATCH_BYTES) / float(MIB), 2),
+            "cuda_ctx_overhead_mib": round(CUDA_CTX_OVERHEAD_BYTES / float(MIB), 2),
+            "vram_alloc_32k_gib": round(q5_alloc_32k_b / float(GIB), 4),
+            "vram_alloc_64k_gib": round(q5_alloc_64k_b / float(GIB), 4),
+            "vram_alloc_128k_gib": round(q5_alloc_128k_b / float(GIB), 4),
+            "vram_total_with_cuda_ctx_128k_gib": float(full_budget_q5["vram_total_128k_gib"]),
+            "vram_128k_free_mib_mxfp8_only": float(full_budget_q5["vram_free_128k_mib"]),
+            "vram_128k_free_mib_with_39p31mib_slqw4ple_cache": float(full_budget_q5_cache["vram_free_128k_mib"]),
+            "verification_status": "verified_cpu_deterministic_unit_test_pending_live_longctx_gpu_timing",
+        },
+    }
     gates = {
         "quant_calls_exact": quant_calls == expected_quant_calls,
         "lattice_roundtrip_zero_err": max_rt_err == 0.0,
@@ -1376,6 +1427,8 @@ def run_full_pipeline(
         "iris_full_fmix32": pack_res["iris_full_fmix32"],
         "num_tensors": pack_res["num_tensors"],
         "gpu_payload_bytes": int(vinfo["gpu_payload_bytes"]),
+        "gpu_payload_vs_analytical_delta_bytes": gpu_payload_delta_b,
+        "gpu_payload_delta_explanation": gpu_payload_delta_expl,
         "cpu_payload_bytes": int(vinfo["cpu_payload_bytes"]),
         "quant_calls": quant_calls,
         "expected_quant_calls": expected_quant_calls,
@@ -1387,6 +1440,7 @@ def run_full_pipeline(
         "mean_sqnr_db_by_group": mean_sqnr_by_group,
         "ple_opt": extra_manifest["ple_opt"],
         "full_35b_budget": full_budget,
+        "kv_cache_modes": kv_cache_modes,
         "energy_power_status": ENERGY_POWER_STATUS_UNCONTROLLED,
         "energy_disclaimer": ENERGY_DISCLAIMER,
         "gates": gates,
@@ -1418,8 +1472,8 @@ def run_full_pipeline(
             "dofs_g_ple": kn_info["dofs_g_ple"],
             "energy_before": kn_info["energy_before"],
             "energy_after": kn_info["energy_after"],
-            "max_delta_f0": float(f"{kn_max_delta_f0:.4e}"),
-            "mean_delta_f0": float(f"{kn_mean_delta_f0:.4e}"),
+            "bf16_max_delta_f0": float(f"{kn_max_delta_f0:.4e}"),
+            "bf16_mean_delta_f0": float(f"{kn_mean_delta_f0:.4e}"),
             "spot_nll": kn_eval_spot["nll"],
         },
         "routed_moe_codec_ab": {
@@ -1450,6 +1504,7 @@ def run_full_pipeline(
             "bytes": pack_res["archive_bytes"],
             "gib": round(pack_res["archive_bytes"] / float(GIB), 4),
             "sha256": pack_res["archive_sha256"],
+            "effective_bpw": avg_bpw,
             "gpu_payload_gib": round(vinfo["gpu_payload_bytes"] / float(GIB), 4),
             "cpu_payload_gib": round(vinfo["cpu_payload_bytes"] / float(GIB), 4),
             "iris_step_fmix32": pack_res["iris_step_fmix32"],
@@ -1593,7 +1648,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = run_mock_selftest()
         sys.stdout.write(json.dumps({
             "verdict_overall_pass": res["verdict_overall_pass"],
-            "kn_max_delta_f0": res["kn_invariance"]["max_delta_f0"],
+            "kn_max_delta_f0": res["kn_invariance"]["bf16_max_delta_f0"],
             "bf16_nll": res["bf16_teacher_eval"]["nll"],
             "b2_zeroshot_nll": res["b2_zeroshot_eval"]["nll"],
             "b2_final_nll": res["b2_final_eval"]["nll"],

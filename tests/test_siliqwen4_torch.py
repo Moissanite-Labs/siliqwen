@@ -64,13 +64,22 @@ class TestSiliQwen4TorchCPU(unittest.TestCase):
         self.assertTrue(res["passed"])
         self.assertEqual(res["packed_q5_bytes_per_tok_35b"], 5845)
         self.assertEqual(res["bf16_bytes_per_tok_35b"], 23040)
+        self.assertEqual(res["recurrent_plus_scratch_mib"], 110.02)
+        self.assertGreaterEqual(res["k_nvfp4_sqnr_db"], 20.0)
+        self.assertGreaterEqual(res["v_nvfp4_sqnr_db"], 20.0)
+        self.assertGreaterEqual(res["idx_q5_d4_sqnr_db"], 9.5)
         for ctx_tag in ("32k", "64k", "128k"):
             b = res["ctx_budgets_35b"][ctx_tag]
             self.assertTrue(b["fits_7p8gib_alloc"])
             self.assertTrue(b["fits_8gib_vram"])
+        for ve in ("168", "160"):
+            for ctx_tag in ("32k", "64k", "128k"):
+                self.assertTrue(res["vram_experts_profiles_35b"][ve][ctx_tag]["fits_7p5gib_laptop_with_lora"])
         self.assertGreater(res["mock_dense_prefill_cos"], 0.995)
         self.assertGreater(res["mock_dense_min_decode_cos"], 0.995)
         self.assertGreater(res["mock_sparse_min_decode_cos"], 0.980)
+        for bk, bv in res["boundary_checks"].items():
+            self.assertTrue(bv, f"boundary check failed: {bk}")
         for nk, nv in res["negative_controls"].items():
             self.assertTrue(nv, f"negative control failed: {nk}")
 
