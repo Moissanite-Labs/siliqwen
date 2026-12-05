@@ -78,7 +78,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--max-new-tokens", type=int, default=32)
     ap.add_argument("--det-tokens", type=int, default=6)
     ap.add_argument("--max-vram-gib", type=float, default=7.80)
+    ap.add_argument("--max-host-rss-gib", type=float, default=23.0)
     ap.add_argument("--vram-experts", type=int, default=None)
+    ap.add_argument("--kv-cache-mode", type=str, choices=("packed_q5", "bf16"), default="packed_q5")
     args = ap.parse_args(argv)
 
     require(torch.cuda.is_available(), "NO_CUDA", "CUDA device required for RTX 3080 benchmark")
@@ -118,7 +120,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_vram_gib=args.max_vram_gib,
         vram_experts_override=args.vram_experts,
         skip_preload_verify=True,
-        nvfp4_kv=True,
+        kv_cache_mode=args.kv_cache_mode,
     )
     load_s = round(time.perf_counter() - t_l0, 3)
 
@@ -208,8 +210,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "preload_archive_verified": bool(vinfo["verified"]),
         "peak_vram_alloc_under_7p8gib": peak_alloc_gib <= args.max_vram_gib,
         "peak_vram_reserved_under_8gib": peak_res_gib <= 8.0,
+        "host_rss_under_limit": float(rss_end["vm_hwm_gib"]) <= args.max_host_rss_gib,
         "nvml_telemetry_complete": bool(nvml_summary.get("telemetry_complete", False)),
         "det_3x_tokens_exact": bool(det_3x_tokens_exact),
+        "det_3x_logits_sha_exact": bool(det_3x_logits_sha_exact),
         "non_degenerate_outputs": bool(non_degenerate),
         "post_teardown_vram_zero": post_teardown_alloc_b == 0,
     }
@@ -231,6 +235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "cpu_payload_gib": round(vinfo["cpu_payload_bytes"] / float(GIB), 4),
             "vram_experts_loaded": int(args.vram_experts if args.vram_experts is not None else vinfo["header"]["routed_vram_experts"]),
             "lora_attached": bool(lora_path.is_file()),
+            "kv_cache_mode": str(args.kv_cache_mode),
         },
         "timing_and_memory": {
             "preload_verify_seconds": verify_s,

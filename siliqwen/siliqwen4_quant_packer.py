@@ -361,7 +361,8 @@ def apply_qwen4_posttrain_kn_torch(
                 state_dict[op_key] = op.to(state_dict[op_key].dtype)
                 dofs_g_diag += int(d.numel())
 
-            # 6. Offline Non-Abelian PLE Gauge G_PLE = GL(d_ple)^H (streaming over shards: 0.6 GiB peak vs 152 GiB!)
+            # 6. Offline Non-Abelian PLE Gauge G_PLE = GL(d_ple)^H
+            #    Two-pass 65,536-row chunked streaming over shards (~0.5 GiB peak vs 152+ GiB full cat!)
             kp_key = f"{p_pfx}.ple.key_proj.weight"
             vp_ple_key = f"{p_pfx}.ple.value_proj.weight"
             if kp_key in state_dict and vp_ple_key in state_dict:
@@ -376,31 +377,35 @@ def apply_qwen4_posttrain_kn_torch(
                     h_orth = _hadamard_matrix_torch(hd_p, device="cpu")
                     offsets = [int(x) for x in state_dict[f"{p_pfx}.ple.ple_embedding.ngram_heads_offsets"].to("cpu").tolist()]
                     vsizes = [int(x) for x in state_dict[f"{p_pfx}.ple.ple_embedding.ngram_heads_vocab_sizes"].to("cpu").tolist()]
+                    ple_row_chunk = 65536
 
-                    # Pass 1: stream shards one by one to accumulate exact per-head Gram / column norms
+                    # Pass 1: stream shards in <=65,536-row FP64 chunks to accumulate exact per-head Gram / column norms
                     gram_e_sum = [torch.zeros((hd_p, hd_p), dtype=torch.float64) for _ in range(cfg.ple_num_heads)]
                     col_sq_sum = [torch.zeros((hd_p,), dtype=torch.float64) for _ in range(cfg.ple_num_heads)]
                     head_rows = [0] * cfg.ple_num_heads
                     energy_before += float((w_k ** 2).sum().item() + (w_v ** 2).sum().item())
                     cur_row = 0
                     for sk in shard_keys:
-                        sh_f64 = state_dict[sk].to(device="cpu", dtype=torch.float64)
-                        s_len = int(sh_f64.shape[0])
-                        s_lo = cur_row
-                        s_hi = cur_row + s_len
-                        energy_before += float((sh_f64 * sh_f64).sum().item())
-                        for h_i in range(cfg.ple_num_heads):
-                            ov_lo = max(s_lo, offsets[h_i])
-                            ov_hi = min(s_hi, offsets[h_i] + vsizes[h_i])
-                            if ov_hi > ov_lo:
-                                sub = sh_f64[ov_lo - s_lo : ov_hi - s_lo, :]
-                                if ple_gl_whiten:
-                                    gram_e_sum[h_i] += sub.t() @ sub
-                                else:
-                                    col_sq_sum[h_i] += (sub * sub).sum(dim=0)
-                                head_rows[h_i] += ov_hi - ov_lo
-                        cur_row = s_hi
-                        del sh_f64
+                        sh_src = state_dict[sk]
+                        s_len = int(sh_src.shape[0])
+                        for r0 in range(0, s_len, ple_row_chunk):
+                            r1 = min(s_len, r0 + ple_row_chunk)
+                            ch_f64 = sh_src[r0:r1].to(device="cpu", dtype=torch.float64)
+                            c_lo = cur_row + r0
+                            c_hi = cur_row + r1
+                            energy_before += float((ch_f64 * ch_f64).sum().item())
+                            for h_i in range(cfg.ple_num_heads):
+                                ov_lo = max(c_lo, offsets[h_i])
+                                ov_hi = min(c_hi, offsets[h_i] + vsizes[h_i])
+                                if ov_hi > ov_lo:
+                                    sub = ch_f64[ov_lo - c_lo : ov_hi - c_lo, :]
+                                    if ple_gl_whiten:
+                                        gram_e_sum[h_i] += sub.t() @ sub
+                                    else:
+                                        col_sq_sum[h_i] += (sub * sub).sum(dim=0)
+                                    head_rows[h_i] += ov_hi - ov_lo
+                            del ch_f64
+                        cur_row += s_len
 
                     # Compute exact invertible M_h and M_h^{-1} per head (d_ple x d_ple)
                     m_mats: list[Any] = []
@@ -440,26 +445,31 @@ def apply_qwen4_posttrain_kn_torch(
                         m_mats.append(m_h)
                         dofs_g_ple += hd_p * hd_p
 
-                    # Pass 2: stream-transform each PLE shard in place
+                    # Pass 2: stream-transform each PLE shard in <=65,536-row FP64 chunks
                     cur_row = 0
                     for sk in shard_keys:
-                        orig_dt = state_dict[sk].dtype
-                        orig_dev = state_dict[sk].device
-                        sh_f64 = state_dict[sk].to(device="cpu", dtype=torch.float64)
-                        s_len = int(sh_f64.shape[0])
-                        s_lo = cur_row
-                        s_hi = cur_row + s_len
-                        for h_i in range(cfg.ple_num_heads):
-                            ov_lo = max(s_lo, offsets[h_i])
-                            ov_hi = min(s_hi, offsets[h_i] + vsizes[h_i])
-                            if ov_hi > ov_lo:
-                                a0 = ov_lo - s_lo
-                                a1 = ov_hi - s_lo
-                                sh_f64[a0:a1, :] = sh_f64[a0:a1, :] @ m_mats[h_i]
-                        energy_after += float((sh_f64 * sh_f64).sum().item())
-                        state_dict[sk] = sh_f64.to(device=orig_dev, dtype=orig_dt)
-                        cur_row = s_hi
-                        del sh_f64
+                        sh_src = state_dict[sk]
+                        orig_dt = sh_src.dtype
+                        orig_dev = sh_src.device
+                        s_len = int(sh_src.shape[0])
+                        sh_out = torch.empty_like(sh_src)
+                        for r0 in range(0, s_len, ple_row_chunk):
+                            r1 = min(s_len, r0 + ple_row_chunk)
+                            ch_f64 = sh_src[r0:r1].to(device="cpu", dtype=torch.float64)
+                            c_lo = cur_row + r0
+                            c_hi = cur_row + r1
+                            for h_i in range(cfg.ple_num_heads):
+                                ov_lo = max(c_lo, offsets[h_i])
+                                ov_hi = min(c_hi, offsets[h_i] + vsizes[h_i])
+                                if ov_hi > ov_lo:
+                                    a0 = ov_lo - c_lo
+                                    a1 = ov_hi - c_lo
+                                    ch_f64[a0:a1, :] = ch_f64[a0:a1, :] @ m_mats[h_i]
+                            energy_after += float((ch_f64 * ch_f64).sum().item())
+                            sh_out[r0:r1] = ch_f64.to(device=orig_dev, dtype=orig_dt)
+                            del ch_f64
+                        state_dict[sk] = sh_out
+                        cur_row += s_len
 
                     energy_after += float((w_k ** 2).sum().item() + (w_v ** 2).sum().item())
                     state_dict[kp_key] = w_k.to(device=state_dict[kp_key].device, dtype=state_dict[kp_key].dtype)
@@ -605,7 +615,7 @@ def pack_state_dict_to_slqw4(
             continue
         codec_id, residency = sel
         expected_quant_calls += 1
-        raw_b, _, sqnr_db, rt_err = pack_tensor_torch(tensor, codec_id)
+        raw_b, _, sqnr_db, rt_err = pack_tensor_torch(tensor, codec_id, return_dq=False)
         quant_calls += 1
         require(rt_err <= 1e-9, "LATTICE_RT_ERR_NONZERO", f"{name}: rt_err={rt_err}")
         if rt_err > max_rt_err:

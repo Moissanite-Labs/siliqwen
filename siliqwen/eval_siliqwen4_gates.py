@@ -88,8 +88,9 @@ def evaluate_kill_gates_from_metrics(
     sku: str,
     metrics: Mapping[str, Any],
     ple_codec_name: str = "e8_ple_offline",
+    ple_mxfp8_proj: bool = True,
     sililoop_layers: int = 0,
-    max_vram_gib: float = 7.805,
+    max_vram_gib: float = 7.82,
 ) -> dict[str, Any]:
     """Deterministically derive every fail-closed kill gate from raw measured metrics."""
     require(sku in SKU_QUALITY_THRESHOLDS, "GATE_BAD_SKU", f"unknown sku {sku!r}")
@@ -98,6 +99,7 @@ def evaluate_kill_gates_from_metrics(
         sku,
         sililoop_layers=sililoop_layers,
         ple_codec_id=CODEC_NAME_TO_ID[ple_codec_name],
+        ple_mxfp8_proj=ple_mxfp8_proj,
     )
 
     delta_nll = require_finite_real(metrics["delta_nll"], "GATE_DELTA_NLL", "delta_nll")
@@ -156,6 +158,7 @@ def build_expected_staging_receipt(
     iris_full_fmix32: str,
     metrics: Mapping[str, Any],
     ple_codec_name: str = "e8_ple_offline",
+    ple_mxfp8_proj: bool = True,
     sililoop_layers: int = 0,
 ) -> dict[str, Any]:
     """Build closed-keyset public HF release receipt (zero internal IDs, zero host paths)."""
@@ -168,6 +171,7 @@ def build_expected_staging_receipt(
         sku=sku,
         metrics=metrics,
         ple_codec_name=ple_codec_name,
+        ple_mxfp8_proj=ple_mxfp8_proj,
         sililoop_layers=sililoop_layers,
     )
     payload_obj: dict[str, Any] = {

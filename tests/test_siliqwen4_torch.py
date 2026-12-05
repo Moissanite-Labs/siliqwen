@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from siliqwen.eval_siliqwen4_gates import run_mock_torch_gate_eval  # noqa: E402
 from siliqwen.siliqwen4_codecs import PRIMARY_FLAGSHIP_SKU  # noqa: E402
+from siliqwen.siliqwen4_packed_engine import run_packed_q5_kv_budget_and_parity_selftest  # noqa: E402
 from siliqwen.siliqwen4_quant_packer import run_torch_selftest  # noqa: E402
 
 
@@ -57,6 +58,21 @@ class TestSiliQwen4TorchCPU(unittest.TestCase):
             self.assertTrue(res["skus"][sku]["overall_pass"])
             self.assertEqual(res["skus"][sku]["status"], "PROMOTE")
             self.assertTrue(res["skus"][sku]["detreduce_3x_exact"])
+
+    def test_03_packed_q5_kv_memory_budgets_bf16_parity_and_neg_controls(self) -> None:
+        res = run_packed_q5_kv_budget_and_parity_selftest()
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["packed_q5_bytes_per_tok_35b"], 5845)
+        self.assertEqual(res["bf16_bytes_per_tok_35b"], 23040)
+        for ctx_tag in ("32k", "64k", "128k"):
+            b = res["ctx_budgets_35b"][ctx_tag]
+            self.assertTrue(b["fits_7p8gib_alloc"])
+            self.assertTrue(b["fits_8gib_vram"])
+        self.assertGreater(res["mock_dense_prefill_cos"], 0.995)
+        self.assertGreater(res["mock_dense_min_decode_cos"], 0.995)
+        self.assertGreater(res["mock_sparse_min_decode_cos"], 0.980)
+        for nk, nv in res["negative_controls"].items():
+            self.assertTrue(nv, f"negative control failed: {nk}")
 
 
 if __name__ == "__main__":

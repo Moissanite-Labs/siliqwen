@@ -819,6 +819,7 @@ def compute_qwen4_8gb_budget(
     ple_gpu_cache_bytes: int = 0,
     ple_effective_bytes: int | None = None,
     qsa_indexer_mode: str = "fp8_uncomp",
+    routed_codec_id: int | None = None,
 ) -> dict[str, Any]:
     """Exact pure-int/Fraction 8 GiB VRAM + 31 GiB RAM budget verification for B1, B2, and B2-Max.
 
@@ -846,14 +847,15 @@ def compute_qwen4_8gb_budget(
     )
     gp = QWEN4_GROUP_PARAMS
     if sku == "B1":
-        routed_codec = CODEC_D4_4D4STAR_H64
+        routed_codec = CODEC_D4_4D4STAR_H64 if routed_codec_id is None else routed_codec_id
         vram_experts, cpu_experts = 256, 0
     elif sku == "B2":
-        routed_codec = CODEC_D4_4D4_H64
+        routed_codec = CODEC_D4_4D4_H64 if routed_codec_id is None else routed_codec_id
         vram_experts, cpu_experts = 184, 72
     else:
-        routed_codec = CODEC_E8_H64
+        routed_codec = CODEC_E8_H64 if routed_codec_id is None else routed_codec_id
         vram_experts, cpu_experts = 96, 160
+    require(routed_codec in CODEC_RATES_BPW, "BAD_ROUTED_CODEC", f"unsupported routed_codec={routed_codec!r}")
 
     routed_bpw = CODEC_RATES_BPW[routed_codec]
     dense_e8_bpw = CODEC_RATES_BPW[CODEC_E8_H64]
@@ -2010,16 +2012,23 @@ def unpack_tensor_torch(
         n_grp = n_el // 64
         require(len(raw) == n_grp * 33, "E8_UNPACK_LEN", f"{len(raw)} != {n_grp * 33}")
         g = raw_u8.reshape(n_grp, 33)
-        sc = fp8_lut[g[:, 0].to(torch.int64)]
-        nb = g[:, 1:].reshape(n_grp, 8, 4)
-        nibs = torch.stack((nb & 15, (nb >> 4) & 15), dim=-1).reshape(n_grp, 8, 8)
         b_mat = torch.tensor(_E8_B, dtype=torch.float64, device=dev)
         shift = torch.tensor(_E8_SHIFT, dtype=torch.float64, device=dev)
-        c_dec = _e8_decode_nibbles_torch(nibs, b_mat, shift)
-        dec_rot = ((c_dec - shift) * sc.unsqueeze(-1).unsqueeze(-1)).reshape(n_grp, 64)
-        if codec_id == CODEC_E8_H64:
-            dec_rot = fwht_orth_torch(dec_rot, 64)
-        return dec_rot.reshape(shape_t).to(dtype=torch.float32)
+        out_flat = torch.empty((n_grp, 64), dtype=torch.float32, device=dev)
+        chunk_groups = 16384  # Tiled FP64 Voronoi decode (~48 MiB scratch instead of multi-GiB!)
+        for g0 in range(0, n_grp, chunk_groups):
+            g1 = min(n_grp, g0 + chunk_groups)
+            gc_s = g[g0:g1]
+            ng = g1 - g0
+            sc = fp8_lut[gc_s[:, 0].to(torch.int64)]
+            nb = gc_s[:, 1:].reshape(ng, 8, 4)
+            nibs = torch.stack((nb & 15, (nb >> 4) & 15), dim=-1).reshape(ng, 8, 8)
+            c_dec = _e8_decode_nibbles_torch(nibs, b_mat, shift)
+            dec_rot = ((c_dec - shift) * sc.unsqueeze(-1).unsqueeze(-1)).reshape(ng, 64)
+            if codec_id == CODEC_E8_H64:
+                dec_rot = fwht_orth_torch(dec_rot, 64)
+            out_flat[g0:g1] = dec_rot.to(dtype=torch.float32)
+        return out_flat.reshape(shape_t)
 
     raise SiliQwen4Error("UNKNOWN_CODEC_ID", f"unknown codec_id={codec_id}")
 

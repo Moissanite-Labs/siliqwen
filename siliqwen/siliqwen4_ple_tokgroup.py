@@ -8,9 +8,10 @@ Integrates:
     (CRC-32 + SHA-256 verified, fail-closed GL-whitening -> MXFP8 projection guard).
   - Exact zero-float Fraction verification of the 256-point shifted D4+(1/2)^4 spherical ball
     (||y||^2 <= 9: 8 + 32 + 48 + 64 + 104 = 256, exact D^1 = D^3 = 0, D^2 = 432 * I_4).
-  - Exact pure-int/Fraction B2 Pro + SLQW4PLE (38.15 -> 3.83/3.23 GiB PLE, 159.99 MiB GPU cache
+  - Exact pure-int/Fraction B2 Pro + SLQW4PLE (38.15 -> 3.83/3.23 GiB PLE, 39.31 MiB GPU cache
     + MXFP8 proj, 12.56 -> 6.56/5.96 GiB Host RAM) & Q5 QSA Indexer (85 B/tok Block-4 D4+H64,
-    128K in 8 GiB VRAM with +44.36 MiB free, 256K/1M tiered) budget oracles.
+    128K in 8 GiB VRAM with +5.04 MiB free incl. 39.31 MiB cache & 7,680 B tail / +34.05 MiB
+    MXFP8-only / +44.36 MiB base, 256K/1M tiered) budget oracles.
 """
 
 from __future__ import annotations
@@ -454,7 +455,7 @@ def compute_slqw4ple_and_q5_b2_pro_summary() -> dict[str, Any]:
     embed_cpu = quant_bytes_exact(gp["embed_tokens"], CODEC_RATES_BPW[CODEC_MXFP8_G32])
     non_ple_ram = embed_cpu + routed_cpu
 
-    # 1. SLQW4PLE @ 64K (conservative uncompressed KV+idx + 159.99 MiB GPU cache + MXFP8 proj)
+    # 1. SLQW4PLE @ 64K (conservative uncompressed FP8 idx + 39.31 MiB GPU cache + MXFP8 proj)
     vram_64k_slqw4ple = fixed_vram_overhead + gpu_addition_bytes + 65536 * (
         NVFP4_MAIN_KV_BYTES_PER_TOK + QSA_FP8_UNCOMP_IDX_BYTES_PER_TOK
     )

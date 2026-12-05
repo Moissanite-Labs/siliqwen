@@ -922,6 +922,7 @@ def run_full_pipeline(
     cal_expert_hist = [[0] * arch.num_experts for _ in range(arch.num_layers)]
     bf16_cal = mem_model.eval_chunks(cal_chunks, collect_teacher_top64=(not skip_lora), expert_hist=cal_expert_hist)
     cal_teacher_top64 = bf16_cal.pop("teacher_top64", None)
+    bf16_cal_4ch = mem_model.eval_chunks(cal_chunks[:4])
     zipf_hot_orders = [
         sorted(range(arch.num_experts), key=lambda e, row=cal_expert_hist[l]: (-row[e], e))
         for l in range(arch.num_layers)
@@ -992,7 +993,7 @@ def run_full_pipeline(
         f"-> SELECTED {CODEC_ID_TO_NAME[routed_codec_id]}"
     )
 
-    # 4b. Empirically gate PLE codec (2.125 bpw D4_SHIFT256 vs 4.125 bpw E8_PLE_OFFLINE) on real held-out WT2!
+    # 4b. Empirically gate PLE codec (2.125 bpw D4_SHIFT256 vs 4.125 bpw E8_PLE_OFFLINE) strictly on validation split!
     ple_shard_keys = [
         f"model.language_model.layers.{arch.ple_layer_idx}.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
         for s in range(arch.ple_shards)
@@ -1000,7 +1001,7 @@ def run_full_pipeline(
     ple_codec_id = CODEC_D4_SHIFT256_H64
     ple_codec_name = "d4_shift256_h64"
     ple_backup_needed = False
-    _log("Quantizing 128 PLE shards at 2.125 bpw (d4_shift256_h64) & checking PLE-only WT2 Delta_NLL...")
+    _log("Quantizing 128 PLE shards at 2.125 bpw (d4_shift256_h64) & checking PLE-only validation Delta_NLL...")
     ple_packed_temp: dict[str, tuple[bytes, float, float]] = {}
     ple_d4_sqnrs: list[float] = []
     for sk in ple_shard_keys:
@@ -1010,9 +1011,9 @@ def run_full_pipeline(
         ple_d4_sqnrs.append(sq)
         state_dict[sk] = dq.to(device="cpu", dtype=target_dtype)
         del t_gpu, dq
-    ple_only_eval = mem_model.eval_chunks(eval_chunks[:4])
-    ple_delta_nll_est = round(ple_only_eval["nll"] - bf16_eval_4ch["nll"], 6)
-    _log(f"PLE-only 2.125 bpw WT2(4ch) NLL={ple_only_eval['nll']} (vs BF16 4ch {bf16_eval_4ch['nll']}, delta={ple_delta_nll_est:+.5f}, mean_sqnr={sum(ple_d4_sqnrs)/len(ple_d4_sqnrs):.2f} dB)")
+    ple_only_cal = mem_model.eval_chunks(cal_chunks[:4])
+    ple_delta_nll_est = round(ple_only_cal["nll"] - bf16_cal_4ch["nll"], 6)
+    _log(f"PLE-only 2.125 bpw Validation(4ch) NLL={ple_only_cal['nll']} (vs BF16 cal-4ch {bf16_cal_4ch['nll']}, delta={ple_delta_nll_est:+.5f}, mean_sqnr={sum(ple_d4_sqnrs)/len(ple_d4_sqnrs):.2f} dB)")
 
     # Keep 2.125 bpw D4_SHIFT256 (5.07 GiB!) if PLE delta <= +0.025, else upgrade PLE to 4.125 bpw E8_PLE_OFFLINE (9.84 GiB)
     if ple_delta_nll_est > 0.025 and not is_mock:
@@ -1130,7 +1131,8 @@ def run_full_pipeline(
     phase4_quant_s = round(time.perf_counter() - t4, 2)
     _log(f"Quantized {quant_calls} tensors in {phase4_quant_s}s: avg_bpw={avg_bpw} total_payload={total_payload_bytes / GIB:.3f} GiB mean_sqnr={mean_sqnr_by_group}")
 
-    # Evaluate Zero-Shot Quantized B2 Pro on Held-Out WikiText-2 + Live Prompts
+    # Evaluate Zero-Shot Quantized B2 Pro on Validation (for LoRA keep gate) + Held-Out WikiText-2
+    b2_zeroshot_cal = mem_model.eval_chunks(cal_chunks[:4])
     b2_zeroshot_eval = mem_model.eval_chunks(eval_chunks, teacher_top64=eval_teacher_top64)
     b2_zeroshot_eval["delta_nll"] = round(b2_zeroshot_eval["nll"] - bf16_eval["nll"], 6)
     b2_zeroshot_eval["delta_ppl"] = round(b2_zeroshot_eval["ppl"] - bf16_eval["ppl"], 4)
@@ -1182,17 +1184,21 @@ def run_full_pipeline(
                 lora_train = None
                 break
         if lora_train is not None:
+            b2_lora_cal = mem_model.eval_chunks(cal_chunks[:4])
+            improved = b2_lora_cal["nll"] < b2_zeroshot_cal["nll"]
             b2_lora_eval = mem_model.eval_chunks(eval_chunks, teacher_top64=eval_teacher_top64)
             b2_lora_eval["delta_nll"] = round(b2_lora_eval["nll"] - bf16_eval["nll"], 6)
             b2_lora_eval["delta_ppl"] = round(b2_lora_eval["ppl"] - bf16_eval["ppl"], 4)
             _log(
-                f"B2 Pro + K=1 LoRA Held-Out WT2: NLL={b2_lora_eval['nll']} (Delta={b2_lora_eval['delta_nll']:+.6f}) "
+                f"B2 Pro + K=1 LoRA Validation(4ch) NLL={b2_lora_cal['nll']} (vs {b2_zeroshot_cal['nll']}, kept={improved}) | "
+                f"Held-Out WT2: NLL={b2_lora_eval['nll']} (Delta={b2_lora_eval['delta_nll']:+.6f}) "
                 f"PPL={b2_lora_eval['ppl']} KL={b2_lora_eval['top64_kl_div']} (train {lora_train['wall_seconds']}s)"
             )
-            improved = b2_lora_eval["nll"] < b2_zeroshot_eval["nll"]
             lora_info = {
                 "enabled": True,
                 "train": lora_train,
+                "validation_nll_before": b2_zeroshot_cal["nll"],
+                "validation_nll_after": b2_lora_cal["nll"],
                 "heldout_eval": b2_lora_eval,
                 "kept": improved,
             }
@@ -1344,6 +1350,7 @@ def run_full_pipeline(
         PRIMARY_FLAGSHIP_SKU,
         ple_codec_id=ple_codec_id,
         ple_mxfp8_proj=True,
+        routed_codec_id=routed_codec_id,
     )
     gates = {
         "quant_calls_exact": quant_calls == expected_quant_calls,

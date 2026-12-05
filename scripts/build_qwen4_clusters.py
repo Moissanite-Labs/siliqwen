@@ -594,11 +594,23 @@ def build_slqw4ple_layout_spec() -> Dict[str, Any]:
     ple_rows = 160_003_584
     ple_dim = 128
     bf16_bytes = ple_rows * ple_dim * 2
-    gpu_cent = 16384 * 1056
-    gpu_hot = 256700 * 544
+    gpu_cent = 8192 * 1056
+    gpu_hot = 40000 * 544
     mxfp8_delta = 20_971_520 * 33 // 64
-    gpu_add = gpu_cent + gpu_hot + mxfp8_delta
-    b2_64k = 7_368_336_012 + 328 * mib + 65_028_096 + 65536 * 7040 + gpu_add
+    gpu_add = gpu_cent + gpu_hot + mxfp8_delta  # 41,224,192 B = 39.31 MiB (<=40 MiB cap)
+    fixed_vram_base = 7_368_336_012 + 328 * mib + 65_028_096
+    b2_64k = fixed_vram_base + 65536 * 7040 + gpu_add
+    q5_d4_bpt = 5760 + 85
+    q5_e8_bpt = 5760 + 165
+    q5_tail = 7680
+    b2_128k_q5_d4_with_cache = fixed_vram_base + gpu_add + 131072 * q5_d4_bpt + q5_tail
+    b2_128k_q5_e8_with_cache = fixed_vram_base + gpu_add + 131072 * q5_e8_bpt + q5_tail
+    b2_128k_q5_d4_mxfp8_only = fixed_vram_base + mxfp8_delta + 131072 * q5_d4_bpt + q5_tail
+    b2_128k_q5_e8_mxfp8_only = fixed_vram_base + mxfp8_delta + 131072 * q5_e8_bpt + q5_tail
+    b2_128k_q5_d4_base_only = fixed_vram_base + 131072 * q5_d4_bpt + q5_tail
+    max_ctx_q5_d4_with_cache = (8 * gib - (fixed_vram_base + gpu_add + q5_tail)) // q5_d4_bpt
+    max_ctx_q5_d4_mxfp8_only = (8 * gib - (fixed_vram_base + mxfp8_delta + q5_tail)) // q5_d4_bpt
+    max_ctx_q5_d4_base_only = (8 * gib - (fixed_vram_base + q5_tail)) // q5_d4_bpt
     non_ple_ram = 2_930_933_760
     cent_65k = 65536 * 1056
     cmap = (ple_rows // 8) * 2
@@ -674,10 +686,16 @@ def build_slqw4ple_layout_spec() -> Dict[str, Any]:
             "q5_d4_h64_block4_bytes_per_tok": 85,
             "q5_e8_h64_block4_bytes_per_tok": 165,
             "rolling_3tok_tail_bytes_10_layers": 7680,
-            "b2_pro_128k_free_mib_q5_d4": 44.36,
-            "b2_pro_128k_free_mib_q5_e8": 34.36,
-            "b2_pro_max_vram_ctx_tokens_q5_d4": 139030,
-            "tiered_host_kv_1m_indexer_vram_mib": 85.01,
+            "b2_pro_128k_vram_gib_q5_d4": round(b2_128k_q5_d4_with_cache / gib, 4),
+            "b2_pro_128k_free_mib_q5_d4": round((8 * gib - b2_128k_q5_d4_with_cache) / mib, 2),
+            "b2_pro_128k_free_mib_q5_e8": round((8 * gib - b2_128k_q5_e8_with_cache) / mib, 2),
+            "b2_pro_128k_free_mib_q5_d4_no_gpu_cache": round((8 * gib - b2_128k_q5_d4_mxfp8_only) / mib, 2),
+            "b2_pro_128k_free_mib_q5_e8_no_gpu_cache": round((8 * gib - b2_128k_q5_e8_mxfp8_only) / mib, 2),
+            "b2_pro_128k_free_mib_q5_d4_base_no_cache_no_mxfp8": round((8 * gib - b2_128k_q5_d4_base_only) / mib, 2),
+            "b2_pro_max_vram_ctx_tokens_q5_d4": max_ctx_q5_d4_with_cache,
+            "b2_pro_max_vram_ctx_tokens_q5_d4_no_gpu_cache": max_ctx_q5_d4_mxfp8_only,
+            "b2_pro_max_vram_ctx_tokens_q5_d4_base_no_cache_no_mxfp8": max_ctx_q5_d4_base_only,
+            "tiered_host_kv_1m_indexer_vram_mib": round((1048576 * 85 + q5_tail) / mib, 2),
         },
     }
 
@@ -770,6 +788,14 @@ def run_self_test() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="q4_clusters_st_") as td:
         shas = write_outputs(built, Path(td), fmt="jsonl")
         _require(len(shas) == 3, "ST_FILES", "expected 3 outputs")
+        lay = build_slqw4ple_layout_spec()
+        _require(lay["b2_pro_8gb_budget"]["gpu_hot_cache_plus_mxfp8_proj_bytes"] == 41_224_192, "ST_GPU_ADD", "expected 41,224,192 B")
+        _require(lay["b2_pro_8gb_budget"]["gpu_hot_cache_plus_mxfp8_proj_mib"] == 39.31, "ST_GPU_ADD_MIB", "expected 39.31 MiB")
+        _require(lay["b2_pro_8gb_budget"]["vram_64k_gib"] == 7.7113, "ST_64K_GIB", "expected 7.7113 GiB")
+        _require(lay["b2_pro_8gb_budget"]["vram_64k_free_mib"] == 295.68, "ST_64K_FREE", "expected 295.68 MiB")
+        _require(lay["qsa_q5_indexer_8gb_budget"]["b2_pro_128k_free_mib_q5_d4"] == 5.04, "ST_128K_FREE", "expected 5.04 MiB")
+        _require(lay["qsa_q5_indexer_8gb_budget"]["b2_pro_max_vram_ctx_tokens_q5_d4"] == 131977, "ST_MAX_CTX", "expected 131977")
+        _require(lay["qsa_q5_indexer_8gb_budget"]["b2_pro_max_vram_ctx_tokens_q5_d4_no_gpu_cache"] == 137179, "ST_MAX_CTX_NOCACHE", "expected 137179")
     return {
         "mode": "self_test",
         "vocab_size": summary["vocab_size"],

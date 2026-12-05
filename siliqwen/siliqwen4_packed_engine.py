@@ -36,10 +36,13 @@ from .siliqwen4_codecs import (
     CODEC_FP32_RAW,
     CODEC_INT64_RAW,
     CODEC_MXFP8_G32,
+    CONSTANT_RECURRENT_BYTES,
+    CUDA_CTX_OVERHEAD_BYTES,
     GIB,
     MIB,
     RESIDENCY_CPU_PINNED,
     RESIDENCY_GPU,
+    STATIC_SCRATCH_BYTES,
     _D4_15_SHIFT,
     _D4_20_SHIFT,
     _E8_B,
@@ -58,7 +61,6 @@ from .siliqwen4_runtime import (
     Hyst2MoECache256,
     NvmlEnergyMonitorV4,
     Qwen4ArchConfig,
-    quantize_dequant_nvfp4_kv_torch,
     sha256_fp32_bytes,
 )
 
@@ -116,9 +118,147 @@ class FastCodecDequant:
         self.e8_b_f64 = torch.tensor(_E8_B, dtype=torch.float64, device=self.device).contiguous()
         self.e8_shift_f64 = torch.tensor(_E8_SHIFT, dtype=torch.float64, device=self.device).contiguous()
 
-        # UE8M0 power-of-two table [0..255] -> 2^(e - 127)
+        # UE8M0 power-of-two table [0..254] -> 2^(e - 127); byte 0xFF (255) is OCP MXFP8 NaN slot (never +inf)
         exps = torch.arange(256, dtype=torch.float32, device=self.device) - 127.0
-        self.ue8m0_lut_f32 = torch.pow(2.0, exps).contiguous()
+        ue8m0_lut = torch.pow(2.0, exps)
+        ue8m0_lut[255] = float("nan")
+        self.ue8m0_lut_f32 = ue8m0_lut.contiguous()
+
+        # Positive FP8 E4M3FN scale LUT [1..126] (strictly increasing) for on-device Q5 Block-4 D4_SHIFT256+H64 packing
+        self.fp8_pos_1_126_f32 = self.fp8_lut_f32[1:127].contiguous()
+
+        # Packed NVFP4 KV cache LUTs: 4-bit E2M1 nibbles + 1-byte unsigned E5M3 scale per 16 elements (4.5 bpw = 5,760 B/tok)
+        self.e2m1_pos_lut_f32 = torch.tensor(
+            (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), dtype=torch.float32, device=self.device
+        ).contiguous()
+        self.e2m1_signed_lut_f32 = torch.tensor(
+            (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0),
+            dtype=torch.float32,
+            device=self.device,
+        ).contiguous()
+        u_e5m3 = [0.0]
+        for code in range(1, 256):
+            e = code >> 3
+            m = code & 7
+            if e == 0:
+                u_e5m3.append((m / 8.0) * (2.0 ** -14))
+            else:
+                u_e5m3.append((1.0 + m / 8.0) * (2.0 ** (e - 15)))
+        self.u_e5m3_lut_f32 = torch.tensor(u_e5m3, dtype=torch.float32, device=self.device).contiguous()
+
+    def pack_nvfp4_kv(self, t: Any) -> tuple[Any, Any]:
+        """Pack [..., hd] (hd % 16 == 0) into uint8 NVFP4 nibbles + uint8 unsigned E5M3 block-16 scales (9*hd/16 B)."""
+        import torch
+
+        orig_shape = tuple(t.shape)
+        hd = int(orig_shape[-1])
+        require(hd % 16 == 0, "NVFP4_KV_DIM", f"head_dim {hd} must be multiple of 16")
+        x = t.to(device=self.device, dtype=torch.float32).reshape(*orig_shape[:-1], hd // 16, 16)
+        amax = x.abs().amax(dim=-1)  # [..., hd//16]
+        scale_f32 = (amax / 6.0).clamp(min=0.0, max=float(self.u_e5m3_lut_f32[-1].item()))
+
+        idx_hi = torch.searchsorted(self.u_e5m3_lut_f32, scale_f32).clamp(min=0, max=255)
+        idx_lo = (idx_hi - 1).clamp(min=0)
+        v_lo = self.u_e5m3_lut_f32[idx_lo]
+        v_hi = self.u_e5m3_lut_f32[idx_hi]
+        use_hi = (v_hi - scale_f32) < (scale_f32 - v_lo)
+        sc_u8 = torch.where(use_hi, idx_hi, idx_lo).to(torch.uint8)
+        # Preserve non-zero tiny vectors with min positive subnormal scale (code 1) instead of flushing to 0
+        sc_u8 = torch.where((amax > 0.0) & (sc_u8 == 0), torch.ones_like(sc_u8), sc_u8)
+        sc_dec = self.u_e5m3_lut_f32[sc_u8.to(torch.int64)].unsqueeze(-1)
+        sc_safe = sc_dec.clamp_min(1e-12)
+
+        abs_u = (x / sc_safe).abs().clamp(max=6.0)
+        mag_idx = (abs_u.unsqueeze(-1) - self.e2m1_pos_lut_f32).abs().argmin(dim=-1).to(torch.uint8)
+        sign_bit = torch.where(
+            (x < 0.0) & (mag_idx > 0),
+            torch.tensor(8, dtype=torch.uint8, device=self.device),
+            torch.tensor(0, dtype=torch.uint8, device=self.device),
+        )
+        nib = (sign_bit | mag_idx).reshape(*orig_shape[:-1], hd)
+        q_u8 = (nib[..., 0::2] | (nib[..., 1::2] << 4)).contiguous()
+        return q_u8, sc_u8.contiguous()
+
+    def unpack_nvfp4_kv(self, q_u8: Any, sc_u8: Any, *, out_dtype: Any = None) -> Any:
+        """Unpack (q_u8 [..., hd//2], sc_u8 [..., hd//16]) back to [..., hd] in out_dtype."""
+        import torch
+
+        dt = out_dtype if out_dtype is not None else self.compute_dtype
+        lo = (q_u8 & 0x0F).to(torch.int64)
+        hi = ((q_u8 >> 4) & 0x0F).to(torch.int64)
+        vals = torch.stack((self.e2m1_signed_lut_f32[lo], self.e2m1_signed_lut_f32[hi]), dim=-1)
+        lead_shape = q_u8.shape[:-1]
+        hd = int(q_u8.shape[-1]) * 2
+        vals = vals.reshape(*lead_shape, hd // 16, 16)
+        sc = self.u_e5m3_lut_f32[sc_u8.to(torch.int64)].unsqueeze(-1)
+        return (vals * sc).reshape(*lead_shape, hd).to(dt)
+
+    def pack_qsa_idx_block4(self, blk_k: Any) -> tuple[Any, Any | None]:
+        """Pack Block-4 averaged QSA indexer keys [bsz, n_blk, idx_hd].
+
+        For idx_hd % 64 == 0 (real Qwen4 idx_hd=128), uses exact Q5 D4_SHIFT256 + H64
+        (17 B / 64 dims -> 34 B / Block-4 / layer = 85 B/tok across 10 QSA layers).
+        For small synthetic mock dims (idx_hd % 16 == 0, not % 64), uses packed NVFP4 block-16.
+        """
+        import torch
+
+        bsz, n_blk, idx_hd = (int(d) for d in blk_k.shape)
+        if idx_hd % 64 == 0:
+            n_g_per_blk = idx_hd // 64
+            n_grp = bsz * n_blk * n_g_per_blk
+            rot = blk_k.to(device=self.device, dtype=torch.float32).reshape(n_grp, 64) @ self.h64_f32
+            rms = torch.sqrt((rot * rot).mean(dim=-1)).clamp_min(1e-8)
+            cb = self.d4_shift256_lut_f32  # [256, 4]
+            best_mse = torch.full((n_grp,), float("inf"), dtype=torch.float32, device=self.device)
+            best_sb = torch.ones((n_grp,), dtype=torch.uint8, device=self.device)
+            best_codes = torch.zeros((n_grp, 16), dtype=torch.uint8, device=self.device)
+            for mult in (0.55, 0.75, 1.00):
+                target_sc = (rms * mult).clamp(
+                    min=float(self.fp8_pos_1_126_f32[0].item()),
+                    max=float(self.fp8_pos_1_126_f32[-1].item()),
+                )
+                i_hi = torch.searchsorted(self.fp8_pos_1_126_f32, target_sc).clamp(min=0, max=125)
+                i_lo = (i_hi - 1).clamp(min=0)
+                v_lo = self.fp8_pos_1_126_f32[i_lo]
+                v_hi = self.fp8_pos_1_126_f32[i_hi]
+                sb = (torch.where((v_hi - target_sc) < (target_sc - v_lo), i_hi, i_lo) + 1).to(torch.uint8)
+                sc = self.fp8_lut_f32[sb.to(torch.int64)]
+                y = (rot / sc.unsqueeze(-1)).reshape(n_grp, 16, 4)
+                # Chunked nearest-neighbor over D4_SHIFT256 (256 points) to keep scratch tiny
+                codes = torch.empty((n_grp, 16), dtype=torch.uint8, device=self.device)
+                dec_rot = torch.empty((n_grp, 64), dtype=torch.float32, device=self.device)
+                cg = 1024
+                for g0 in range(0, n_grp, cg):
+                    g1 = min(n_grp, g0 + cg)
+                    ys = y[g0:g1]  # [ng, 16, 4]
+                    # ||ys - cb||^2 = ||ys||^2 + ||cb||^2 - 2 ys @ cb^T
+                    d2 = (ys * ys).sum(dim=-1, keepdim=True) + (cb * cb).sum(dim=-1).view(1, 1, 256) - 2.0 * torch.matmul(ys, cb.t())
+                    c_sub = d2.argmin(dim=-1).to(torch.uint8)
+                    codes[g0:g1] = c_sub
+                    dec_rot[g0:g1] = (cb[c_sub.to(torch.int64)].reshape(g1 - g0, 64)) * sc[g0:g1].unsqueeze(-1)
+                mse = ((rot - dec_rot) ** 2).sum(dim=-1)
+                better = mse < best_mse
+                best_mse = torch.where(better, mse, best_mse)
+                best_sb = torch.where(better, sb, best_sb)
+                best_codes = torch.where(better.unsqueeze(-1), codes, best_codes)
+            packed = torch.cat((best_sb.unsqueeze(-1), best_codes), dim=-1).reshape(bsz, n_blk, n_g_per_blk * 17)
+            return packed.contiguous(), None
+        return self.pack_nvfp4_kv(blk_k)
+
+    def unpack_qsa_idx_block4(
+        self,
+        blk_u8: Any,
+        blk_sc: Any | None,
+        idx_hd: int,
+        *,
+        out_dtype: Any = None,
+    ) -> Any:
+        """Unpack Block-4 QSA indexer keys back to [bsz, n_blk, idx_hd]."""
+        dt = out_dtype if out_dtype is not None else self.compute_dtype
+        bsz, n_blk = int(blk_u8.shape[0]), int(blk_u8.shape[1])
+        if blk_sc is None:
+            return self.dequant_u8(blk_u8.reshape(-1), CODEC_D4_SHIFT256_H64, (bsz, n_blk, idx_hd), out_dtype=dt)
+        return self.unpack_nvfp4_kv(blk_u8, blk_sc, out_dtype=dt)
 
     def dequant_u8(
         self,
@@ -148,6 +288,11 @@ class FastCodecDequant:
         if codec_id == CODEC_MXFP8_G32:
             n_grp = n_el // 32
             g = raw_u8.reshape(n_grp, 33)
+            require(
+                not bool((g[:, 0] == 255).any().item()),
+                "MXFP8_UE8M0_NAN_SCALE",
+                "UE8M0 scale byte 0xFF (NaN slot) encountered during MXFP8 dequantization",
+            )
             sc = self.ue8m0_lut_f32[g[:, 0].to(torch.int64)].unsqueeze(-1)
             dq = self.fp8_lut_f32[g[:, 1:].to(torch.int64)] * sc
             return dq.reshape(shape_t).to(dt)
@@ -407,7 +552,7 @@ def _shift_right_ignore_eos(token_ids: Any, shift: int, eos_id: int) -> Any:
 # ---------------------------------------------------------------------------
 
 class SiliQwen4PackedEngine:
-    """Runs real 56.8B Qwen/Qwen4-35B-A3B inside <= 7.8 GiB VRAM & low CPU RSS from .slqw v4."""
+    """Runs real 55.5B packed text-core of Qwen/Qwen4-35B-A3B inside <= 7.8 GiB VRAM & low CPU RSS from .slqw v4."""
 
     def __init__(
         self,
@@ -421,6 +566,8 @@ class SiliQwen4PackedEngine:
         vram_experts_override: int | None = None,
         skip_preload_verify: bool = False,
         nvfp4_kv: bool = True,
+        kv_cache_mode: str | None = None,
+        qsa_token_budget: int = 2048,
     ) -> None:
         import torch
 
@@ -429,7 +576,22 @@ class SiliQwen4PackedEngine:
         self.compute_dtype = compute_dtype if compute_dtype is not None else (
             torch.bfloat16 if self.device.type == "cuda" else torch.float32
         )
-        self.nvfp4_kv = bool(nvfp4_kv)
+        if kv_cache_mode is None:
+            self.kv_cache_mode = "packed_q5" if bool(nvfp4_kv) else "bf16"
+        else:
+            require(
+                kv_cache_mode in ("packed_q5", "bf16"),
+                "BAD_KV_CACHE_MODE",
+                f"kv_cache_mode must be 'packed_q5' or 'bf16', got {kv_cache_mode!r}",
+            )
+            self.kv_cache_mode = str(kv_cache_mode)
+        self.nvfp4_kv = self.kv_cache_mode == "packed_q5"
+        require(
+            type(qsa_token_budget) is int and qsa_token_budget >= 4 and (qsa_token_budget % 4 == 0),
+            "BAD_QSA_TOKEN_BUDGET",
+            f"qsa_token_budget must be multiple of 4 >= 4, got {qsa_token_budget!r}",
+        )
+        self.qsa_token_budget = qsa_token_budget
         self.deq = FastCodecDequant(self.device, self.compute_dtype)
 
         if not skip_preload_verify:
@@ -635,10 +797,39 @@ class SiliQwen4PackedEngine:
         sd = load_file(str(lora_path), device=str(self.device))
         meta_keys = sorted(k[:-len(".lora_A")] for k in sd if k.endswith(".lora_A"))
         for target in meta_keys:
-            a_t = sd[f"{target}.lora_A"].to(device=self.device, dtype=self.compute_dtype)
-            b_t = sd[f"{target}.lora_B"].to(device=self.device, dtype=self.compute_dtype)
+            b_key = f"{target}.lora_B"
+            require(b_key in sd, "LORA_MISSING_B", f"missing {b_key} in LoRA sidecar")
+            require(target in self.entries, "LORA_UNKNOWN_TARGET", f"LoRA target {target!r} not in archive")
+            t_shape = self.entries[target]["shape"]
+            require(len(t_shape) == 2, "LORA_NON_2D_TARGET", f"LoRA target {target!r} shape {t_shape} is not 2D")
+            out_f, in_f = int(t_shape[0]), int(t_shape[1])
+
+            a_raw = sd[f"{target}.lora_A"]
+            b_raw = sd[b_key]
+            require(
+                a_raw.ndim == 2 and b_raw.ndim == 2,
+                "LORA_BAD_SHAPE",
+                f"{target}: lora_A/lora_B must be 2D, got {tuple(a_raw.shape)} and {tuple(b_raw.shape)}",
+            )
+            rank_a, a_in = int(a_raw.shape[0]), int(a_raw.shape[1])
+            b_out, rank_b = int(b_raw.shape[0]), int(b_raw.shape[1])
+            require(
+                rank_a > 0 and rank_a == rank_b and a_in == in_f and b_out == out_f,
+                "LORA_BAD_SHAPE",
+                f"{target}: adapter ({rank_a},{a_in})x({b_out},{rank_b}) mismatches target ({out_f},{in_f})",
+            )
+            require(
+                bool(torch.isfinite(a_raw).all().item()) and bool(torch.isfinite(b_raw).all().item()),
+                "LORA_NONFINITE",
+                f"{target}: non-finite values in lora_A or lora_B",
+            )
+
             sc_k = f"{target}.lora_scale"
             sc = float(sd[sc_k].item()) if sc_k in sd else 1.0
+            require(math.isfinite(sc), "LORA_NONFINITE", f"{target}: non-finite lora_scale={sc!r}")
+
+            a_t = a_raw.to(device=self.device, dtype=self.compute_dtype)
+            b_t = b_raw.to(device=self.device, dtype=self.compute_dtype)
             self.lora_adapters[target] = (a_t, b_t, sc)
 
     def _linear_packed(self, x: Any, weight_name: str) -> Any:
@@ -677,12 +868,16 @@ class SiliQwen4PackedEngine:
         e = self.entries["model.language_model.embed_tokens.weight"]
         abs_off = self.p_off + int(e["offset"])
         cid = int(e["codec_id"])
+        vocab_size = int(e["shape"][0])
         dim = int(e["shape"][1])
         bpr = expected_packed_bytes([dim], cid)
+        mm_len = len(self._mm)
         ids_flat = input_ids.detach().to("cpu", dtype=torch.int64).reshape(-1).tolist()
         raw_cat = bytearray(len(ids_flat) * bpr)
         for i, tid in enumerate(ids_flat):
+            require(0 <= tid < vocab_size, "EMBED_TOKEN_OOB", f"token_id {tid} out of range [0, {vocab_size})")
             r_off = abs_off + tid * bpr
+            require(r_off + bpr <= mm_len, "EMBED_MMAP_OOB", f"token_id {tid} mmap slice [{r_off}:{r_off + bpr}] > {mm_len}")
             raw_cat[i * bpr : (i + 1) * bpr] = self._mm[r_off : r_off + bpr]
         u8 = torch.frombuffer(raw_cat, dtype=torch.uint8).to(self.device)
         out = self.deq.dequant_u8(u8, cid, (len(ids_flat), dim), out_dtype=self.compute_dtype)
@@ -879,15 +1074,8 @@ class SiliQwen4PackedEngine:
         )
         iq = qwen4_apply_rope(iq, cur_cos, cur_sin, unsqueeze_dim=2)
         ik_cur = ik_raw.reshape(bsz, slen, self.cfg.indexer_head_dim)
-        if cache is not None and cache.get("idx_k") is not None:
-            all_ik = torch.cat([cache["idx_k"], ik_cur], dim=1)
-        else:
-            all_ik = ik_cur
-        if cache is not None:
-            cache["idx_k"] = all_ik.detach()
-
-        t_len = int(all_ik.shape[1])
-        past_len = t_len - slen
+        comp_ratio = 4
+        token_budget = self.qsa_token_budget
 
         # 2. Main Q/K/V + Gate + QK-norm + partial RoPE
         qg = self._linear_packed(x, f"{pfx}.q_proj.weight").view(bsz, slen, nq, 2 * hd)
@@ -901,64 +1089,207 @@ class SiliQwen4PackedEngine:
         ).transpose(1, 2)
         v = self._linear_packed(x, f"{pfx}.v_proj.weight").view(bsz, slen, nkv, hd).transpose(1, 2)
         q, k = qwen4_apply_rope(q, cur_cos, cur_sin, k=k, unsqueeze_dim=1)
-
-        if self.nvfp4_kv:
-            k_store = quantize_dequant_nvfp4_kv_torch(k).to(self.compute_dtype)
-            v_store = quantize_dequant_nvfp4_kv_torch(v).to(self.compute_dtype)
-        else:
-            k_store, v_store = k, v
-
-        if cache is not None and cache.get("k") is not None:
-            k_all = torch.cat([cache["k"], k_store], dim=2)
-            v_all = torch.cat([cache["v"], v_store], dim=2)
-        else:
-            k_all, v_all = k_store, v_store
-        if cache is not None:
-            cache["k"] = k_all.detach()
-            cache["v"] = v_all.detach()
-
-        # Build causal mask + QSA top-512 block mask (when t_len > 2048)
-        q_pos = torch.arange(past_len, past_len + slen, device=self.device)[:, None]
-        k_pos = torch.arange(0, t_len, device=self.device)[None, :]
-        causal_ok = k_pos <= q_pos  # [S, T]
-        token_budget = 2048
-        comp_ratio = 4
-        if t_len > token_budget:
-            block_topk = token_budget // comp_ratio
-            sel_mask = torch.zeros((bsz, 1, slen, t_len), dtype=torch.bool, device=self.device)
-            k_ln_w = self.gpu_dense_small[f"{pfx}.indexer.k_layernorm.weight"]
-            for bi in range(bsz):
-                for qi in range(slen):
-                    vis_len = past_len + qi + 1
-                    n_blk = vis_len // comp_ratio
-                    if n_blk > 0:
-                        blk_k = all_ik[bi, : n_blk * comp_ratio].view(n_blk, comp_ratio, self.cfg.indexer_head_dim).float().mean(dim=1).to(self.compute_dtype)
-                        blk_k = qwen4_rms_norm(blk_k, k_ln_w, eps=self.cfg.rms_norm_eps)
-                        g_starts = torch.arange(0, n_blk * comp_ratio, comp_ratio, device=self.device)
-                        blk_k = qwen4_apply_rope(
-                            blk_k.unsqueeze(0),
-                            full_cos[bi, g_starts].unsqueeze(0),
-                            full_sin[bi, g_starts].unsqueeze(0),
-                            unsqueeze_dim=1,
-                        ).squeeze(0)
-                        sc = torch.matmul(iq[bi, qi].float(), blk_k.float().t()).t()
-                        sc = torch.relu(sc).sum(dim=-1) / math.sqrt(float(self.cfg.indexer_head_dim))
-                        top_b = sc.topk(min(block_topk, n_blk), dim=0).indices
-                        for tb in top_b.tolist():
-                            sel_mask[bi, 0, qi, tb * comp_ratio : (tb + 1) * comp_ratio] = True
-                    if n_blk * comp_ratio < vis_len:
-                        sel_mask[bi, 0, qi, n_blk * comp_ratio : vis_len] = True
-            attn_mask = causal_ok[None, None, :, :] & sel_mask
-        else:
-            attn_mask = causal_ok[None, None, :, :]
-
         rep = nq // nkv
-        k_rep = k_all.repeat_interleave(rep, dim=1)
-        v_rep = v_all.repeat_interleave(rep, dim=1)
-        attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=attn_mask, scale=hd ** -0.5)
+
+        if self.kv_cache_mode == "packed_q5":
+            # Real packed uint8 KV (NVFP4 4-bit nibbles + 1 B/16 scale = 5,760 B/tok)
+            # + packed Block-4 Q5 D4_SHIFT256+H64 indexer keys (85 B/tok + <= 7,680 B tail)
+            prev_t_len = int(cache.get("t_len", 0)) if cache is not None else 0
+            t_len = prev_t_len + slen
+            past_len = prev_t_len
+
+            prev_tail = cache.get("idx_k_tail") if cache is not None else None
+            if prev_tail is not None and int(prev_tail.shape[1]) > 0:
+                ik_comb = torch.cat([prev_tail, ik_cur], dim=1)
+            else:
+                ik_comb = ik_cur
+            n_new_blk = int(ik_comb.shape[1]) // comp_ratio
+            rem_tail = int(ik_comb.shape[1]) % comp_ratio
+            prev_blk_u8 = cache.get("idx_k_blk_u8") if cache is not None else None
+            prev_blk_sc = cache.get("idx_k_blk_sc") if cache is not None else None
+            if n_new_blk > 0:
+                blk_means = ik_comb[:, : n_new_blk * comp_ratio].float().view(
+                    bsz, n_new_blk, comp_ratio, self.cfg.indexer_head_dim
+                ).mean(dim=2)
+                new_blk_u8, new_blk_sc = self.deq.pack_qsa_idx_block4(blk_means)
+                if prev_blk_u8 is not None:
+                    all_blk_u8 = torch.cat([prev_blk_u8, new_blk_u8], dim=1)
+                    all_blk_sc = torch.cat([prev_blk_sc, new_blk_sc], dim=1) if new_blk_sc is not None else None
+                else:
+                    all_blk_u8 = new_blk_u8
+                    all_blk_sc = new_blk_sc
+            else:
+                all_blk_u8 = prev_blk_u8
+                all_blk_sc = prev_blk_sc
+            new_tail = ik_comb[:, n_new_blk * comp_ratio :].detach() if rem_tail > 0 else ik_cur[:, :0, :].detach()
+            if cache is not None:
+                cache["t_len"] = t_len
+                cache["idx_k_blk_u8"] = all_blk_u8.detach() if all_blk_u8 is not None else None
+                cache["idx_k_blk_sc"] = all_blk_sc.detach() if all_blk_sc is not None else None
+                cache["idx_k_tail"] = new_tail
+
+            kq_cur, ksc_cur = self.deq.pack_nvfp4_kv(k)
+            vq_cur, vsc_cur = self.deq.pack_nvfp4_kv(v)
+            if cache is not None and cache.get("k_q") is not None:
+                kq_all = torch.cat([cache["k_q"], kq_cur], dim=2)
+                ksc_all = torch.cat([cache["k_sc"], ksc_cur], dim=2)
+                vq_all = torch.cat([cache["v_q"], vq_cur], dim=2)
+                vsc_all = torch.cat([cache["v_sc"], vsc_cur], dim=2)
+            else:
+                kq_all, ksc_all, vq_all, vsc_all = kq_cur, ksc_cur, vq_cur, vsc_cur
+            if cache is not None:
+                cache["k_q"] = kq_all.detach()
+                cache["k_sc"] = ksc_all.detach()
+                cache["v_q"] = vq_all.detach()
+                cache["v_sc"] = vsc_all.detach()
+
+            if t_len <= token_budget:
+                q_pos = torch.arange(past_len, past_len + slen, device=self.device)[:, None]
+                k_pos = torch.arange(0, t_len, device=self.device)[None, :]
+                attn_mask = (k_pos <= q_pos)[None, None, :, :]
+                k_all = self.deq.unpack_nvfp4_kv(kq_all, ksc_all, out_dtype=self.compute_dtype)
+                v_all = self.deq.unpack_nvfp4_kv(vq_all, vsc_all, out_dtype=self.compute_dtype)
+                k_rep = k_all.repeat_interleave(rep, dim=1)
+                v_rep = v_all.repeat_interleave(rep, dim=1)
+                attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=attn_mask, scale=hd ** -0.5)
+            else:
+                # Sparse QSA decode/prefill: unpack ONLY <= token_budget + 3 selected packed K/V tokens (<= 4 MiB scratch!)
+                block_topk = token_budget // comp_ratio
+                k_ln_w = self.gpu_dense_small[f"{pfx}.indexer.k_layernorm.weight"]
+                blk_k_all = (
+                    self.deq.unpack_qsa_idx_block4(
+                        all_blk_u8, all_blk_sc, self.cfg.indexer_head_dim, out_dtype=self.compute_dtype
+                    )
+                    if all_blk_u8 is not None
+                    else None
+                )
+                attn_out = torch.empty((bsz, nq, slen, hd), dtype=self.compute_dtype, device=self.device)
+                for bi in range(bsz):
+                    for qi in range(slen):
+                        vis_len = past_len + qi + 1
+                        n_blk = vis_len // comp_ratio
+                        if n_blk > block_topk and blk_k_all is not None:
+                            blk_k = qwen4_rms_norm(blk_k_all[bi, :n_blk], k_ln_w, eps=self.cfg.rms_norm_eps)
+                            g_starts = torch.arange(0, n_blk * comp_ratio, comp_ratio, device=self.device)
+                            blk_k = qwen4_apply_rope(
+                                blk_k.unsqueeze(0).unsqueeze(0),
+                                full_cos[bi, g_starts].unsqueeze(0),
+                                full_sin[bi, g_starts].unsqueeze(0),
+                                unsqueeze_dim=1,
+                            ).squeeze(0).squeeze(0)
+                            sc = torch.matmul(iq[bi, qi].float(), blk_k.float().t()).t()
+                            sc = torch.relu(sc).sum(dim=-1) / math.sqrt(float(self.cfg.indexer_head_dim))
+                            top_b, _ = torch.sort(sc.topk(block_topk, dim=0).indices)
+                            blk_offs = torch.arange(comp_ratio, device=self.device)
+                            sel_idx = (top_b[:, None] * comp_ratio + blk_offs[None, :]).reshape(-1)
+                            if n_blk * comp_ratio < vis_len:
+                                tail_idx = torch.arange(n_blk * comp_ratio, vis_len, device=self.device)
+                                sel_idx = torch.cat([sel_idx, tail_idx], dim=0)
+                        else:
+                            sel_idx = torch.arange(0, vis_len, device=self.device)
+
+                        k_sel = self.deq.unpack_nvfp4_kv(
+                            kq_all[bi : bi + 1, :, sel_idx, :],
+                            ksc_all[bi : bi + 1, :, sel_idx, :],
+                            out_dtype=self.compute_dtype,
+                        )
+                        v_sel = self.deq.unpack_nvfp4_kv(
+                            vq_all[bi : bi + 1, :, sel_idx, :],
+                            vsc_all[bi : bi + 1, :, sel_idx, :],
+                            out_dtype=self.compute_dtype,
+                        )
+                        k_rep = k_sel.repeat_interleave(rep, dim=1)
+                        v_rep = v_sel.repeat_interleave(rep, dim=1)
+                        q_one = q[bi : bi + 1, :, qi : qi + 1, :]
+                        attn_out[bi : bi + 1, :, qi : qi + 1, :] = F.scaled_dot_product_attention(
+                            q_one, k_rep, v_rep, attn_mask=None, scale=hd ** -0.5
+                        )
+        else:
+            # Exact uncompressed BF16/compute_dtype reference KV + indexer cache (23,040 B/tok in BF16 at 35B)
+            if cache is not None and cache.get("idx_k") is not None:
+                all_ik = torch.cat([cache["idx_k"], ik_cur], dim=1)
+            else:
+                all_ik = ik_cur
+            if cache is not None:
+                cache["idx_k"] = all_ik.detach()
+
+            t_len = int(all_ik.shape[1])
+            past_len = t_len - slen
+
+            if cache is not None and cache.get("k") is not None:
+                k_all = torch.cat([cache["k"], k], dim=2)
+                v_all = torch.cat([cache["v"], v], dim=2)
+            else:
+                k_all, v_all = k, v
+            if cache is not None:
+                cache["k"] = k_all.detach()
+                cache["v"] = v_all.detach()
+
+            q_pos = torch.arange(past_len, past_len + slen, device=self.device)[:, None]
+            k_pos = torch.arange(0, t_len, device=self.device)[None, :]
+            causal_ok = k_pos <= q_pos  # [S, T]
+            if t_len > token_budget:
+                block_topk = token_budget // comp_ratio
+                sel_mask = torch.zeros((bsz, 1, slen, t_len), dtype=torch.bool, device=self.device)
+                k_ln_w = self.gpu_dense_small[f"{pfx}.indexer.k_layernorm.weight"]
+                for bi in range(bsz):
+                    for qi in range(slen):
+                        vis_len = past_len + qi + 1
+                        n_blk = vis_len // comp_ratio
+                        if n_blk > 0:
+                            blk_k = all_ik[bi, : n_blk * comp_ratio].view(n_blk, comp_ratio, self.cfg.indexer_head_dim).float().mean(dim=1).to(self.compute_dtype)
+                            blk_k = qwen4_rms_norm(blk_k, k_ln_w, eps=self.cfg.rms_norm_eps)
+                            g_starts = torch.arange(0, n_blk * comp_ratio, comp_ratio, device=self.device)
+                            blk_k = qwen4_apply_rope(
+                                blk_k.unsqueeze(0).unsqueeze(0),
+                                full_cos[bi, g_starts].unsqueeze(0),
+                                full_sin[bi, g_starts].unsqueeze(0),
+                                unsqueeze_dim=1,
+                            ).squeeze(0).squeeze(0)
+                            sc = torch.matmul(iq[bi, qi].float(), blk_k.float().t()).t()
+                            sc = torch.relu(sc).sum(dim=-1) / math.sqrt(float(self.cfg.indexer_head_dim))
+                            top_b = sc.topk(min(block_topk, n_blk), dim=0).indices
+                            for tb in top_b.tolist():
+                                sel_mask[bi, 0, qi, tb * comp_ratio : (tb + 1) * comp_ratio] = True
+                        if n_blk * comp_ratio < vis_len:
+                            sel_mask[bi, 0, qi, n_blk * comp_ratio : vis_len] = True
+                attn_mask = causal_ok[None, None, :, :] & sel_mask
+            else:
+                attn_mask = causal_ok[None, None, :, :]
+
+            k_rep = k_all.repeat_interleave(rep, dim=1)
+            v_rep = v_all.repeat_interleave(rep, dim=1)
+            attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=attn_mask, scale=hd ** -0.5)
+
         attn_out = attn_out.transpose(1, 2).contiguous().reshape(bsz, slen, nq * hd)
         attn_out = attn_out * torch.sigmoid(gate)
         return self._linear_packed(attn_out, f"{pfx}.o_proj.weight")
+
+    def kv_cache_bytes(self) -> dict[str, Any]:
+        """Exact live byte accounting of QSA main KV + indexer key caches across all QSA layers."""
+        main_kv_b = 0
+        idx_k_b = 0
+        qsa_layers = 0
+        for l_idx, c in enumerate(self.caches):
+            if ((l_idx + 1) % self.cfg.full_attention_interval) != 0:
+                continue
+            qsa_layers += 1
+            for kname in ("k", "v", "k_q", "k_sc", "v_q", "v_sc"):
+                t = c.get(kname)
+                if t is not None:
+                    main_kv_b += int(t.numel()) * int(t.element_size())
+            for iname in ("idx_k", "idx_k_blk_u8", "idx_k_blk_sc", "idx_k_tail"):
+                t = c.get(iname)
+                if t is not None:
+                    idx_k_b += int(t.numel()) * int(t.element_size())
+        return {
+            "kv_cache_mode": self.kv_cache_mode,
+            "qsa_layers": qsa_layers,
+            "past_len": int(self.past_len),
+            "main_kv_bytes": main_kv_b,
+            "idx_k_bytes": idx_k_b,
+            "total_kv_bytes": main_kv_b + idx_k_b,
+        }
 
     def _fetch_expert_weights(self, l_idx: int, eid: int) -> tuple[Any, Any]:
         import torch
@@ -1272,14 +1603,252 @@ def run_parity_selftest_against_transformers() -> dict[str, Any]:
     }
 
 
+def run_packed_q5_kv_budget_and_parity_selftest() -> dict[str, Any]:
+    """Deterministic CPU selftest for packed_q5 KV memory budgets (32K/64K/128K <= 7.80 GiB) & BF16 decode parity."""
+    import tempfile
+    import torch
+    import torch.nn.functional as F
+    from .siliqwen4_codecs import SiliQwen4Error, classify_qwen4_tensor, pack_tensor_torch, write_slqw4_archive
+    from .siliqwen4_runtime import build_qwen4_text_model, init_qwen4_model_deterministic
+
+    torch.manual_seed(20261205)
+    deq = FastCodecDequant("cpu", torch.float32)
+
+    # 1. Real 35B Qwen4 QSA geometry (10 QSA layers, nkv=2, hd=256, idx_hd=128):
+    # Measure exact packed uint8 tensor byte counts for 1 QSA layer at 32K/64K/128K + verify 10-layer scaling
+    n_qsa_layers = 10
+    nkv_35b, hd_35b, idx_hd_35b = 2, 256, 128
+    gpu_weights_35b = 7_379_149_592  # Exact shipped siliqwen4_b2.slqw GPU payload (6.8724 GiB)
+    runtime_scratch_and_rec = CONSTANT_RECURRENT_BYTES + STATIC_SCRATCH_BYTES  # 62.02 MiB + 128 MiB = 190.02 MiB
+    ctx_budgets: dict[str, Any] = {}
+
+    # Pack 1 real-geometry chunk (4,096 tokens) and 1 rolling tail (3 tokens) to measure exact uint8 tensor bytes
+    k_sample = torch.randn((1, nkv_35b, 4096, hd_35b), dtype=torch.float32)
+    v_sample = torch.randn((1, nkv_35b, 4096, hd_35b), dtype=torch.float32)
+    ik_blk_sample = torch.randn((1, 1024, idx_hd_35b), dtype=torch.float32)
+    kq, ksc = deq.pack_nvfp4_kv(k_sample)
+    vq, vsc = deq.pack_nvfp4_kv(v_sample)
+    ik_u8, ik_sc = deq.pack_qsa_idx_block4(ik_blk_sample)
+    require(ik_sc is None, "Q5_IDX_EXPECTED_D4", "idx_hd=128 must use D4_SHIFT256+H64 with None scale tensor")
+
+    # Verify numerical round-trip quality of packed NVFP4 KV & packed Q5-D4 indexer on real 35B dims
+    k_rec = deq.unpack_nvfp4_kv(kq, ksc, out_dtype=torch.float32)
+    v_rec = deq.unpack_nvfp4_kv(vq, vsc, out_dtype=torch.float32)
+    ik_rec = deq.unpack_qsa_idx_block4(ik_u8, ik_sc, idx_hd_35b, out_dtype=torch.float32)
+    k_cos = float(F.cosine_similarity(k_sample.reshape(-1), k_rec.reshape(-1), dim=0).item())
+    v_cos = float(F.cosine_similarity(v_sample.reshape(-1), v_rec.reshape(-1), dim=0).item())
+    ik_cos = float(F.cosine_similarity(ik_blk_sample.reshape(-1), ik_rec.reshape(-1), dim=0).item())
+    k_sqnr_db = float(10.0 * math.log10(float((k_sample ** 2).sum().item()) / max(float(((k_sample - k_rec) ** 2).sum().item()), 1e-12)))
+    ik_sqnr_db = float(10.0 * math.log10(float((ik_blk_sample ** 2).sum().item()) / max(float(((ik_blk_sample - ik_rec) ** 2).sum().item()), 1e-12)))
+
+    bytes_per_layer_4k = (
+        int(kq.numel()) * int(kq.element_size())
+        + int(ksc.numel()) * int(ksc.element_size())
+        + int(vq.numel()) * int(vq.element_size())
+        + int(vsc.numel()) * int(vsc.element_size())
+        + int(ik_u8.numel()) * int(ik_u8.element_size())
+    )
+    bpt_packed_q5_10l = (bytes_per_layer_4k * n_qsa_layers) // 4096
+    require(bpt_packed_q5_10l == 5845, "PACKED_Q5_BPT_EXACT", f"expected 5845 B/tok, got {bpt_packed_q5_10l}")
+    tail_bytes_10l = n_qsa_layers * 3 * idx_hd_35b * 2  # 7,680 B rolling BF16 tail
+    bf16_bpt_10l = n_qsa_layers * (2 * nkv_35b * hd_35b * 2 + idx_hd_35b * 2)  # 23,040 B/tok
+
+    for tag, ctx_toks in (("32k", 32768), ("64k", 65536), ("128k", 131072)):
+        kv_b = ctx_toks * bpt_packed_q5_10l + tail_bytes_10l
+        total_alloc_b = gpu_weights_35b + kv_b + runtime_scratch_and_rec
+        total_vram_with_ctx_b = total_alloc_b + CUDA_CTX_OVERHEAD_BYTES
+        ctx_budgets[tag] = {
+            "ctx_tokens": ctx_toks,
+            "packed_q5_kv_bytes": kv_b,
+            "packed_q5_kv_mib": round(kv_b / float(MIB), 2),
+            "bf16_kv_bytes": ctx_toks * bf16_bpt_10l,
+            "total_alloc_gib": round(total_alloc_b / float(GIB), 4),
+            "total_with_cuda_ctx_gib": round(total_vram_with_ctx_b / float(GIB), 4),
+            "fits_7p8gib_alloc": total_alloc_b <= int(7.80 * GIB),
+            "fits_8gib_vram": total_vram_with_ctx_b <= 8 * GIB,
+        }
+
+    # 2. End-to-end mock SiliQwen4PackedEngine parity (packed_q5 vs bf16) exercising BOTH dense & sparse QSA (>budget)
+    arch = Qwen4ArchConfig(
+        num_layers=4, full_attention_interval=4, hidden_size=64, vocab_size=128,
+        bos_token_id=1, eos_token_id=2, num_experts=8, top_k=2,
+        moe_intermediate_size=32, shared_expert_intermediate_size=32,
+        hc_count=4, hc_lowrank=16, linear_num_key_heads=2, linear_key_head_dim=16,
+        linear_num_value_heads=4, linear_value_head_dim=16, linear_conv_kernel_dim=4,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        indexer_n_heads=2, indexer_kv_heads=1, indexer_head_dim=64,
+        ple_layer_idx=1, ple_num_heads=4, ple_head_dim=16,
+        ple_vocab_per_head=64, ple_shards=2, ple_conv_kernel_size=4,
+    )
+    ref_m = build_qwen4_text_model(arch, dtype=torch.float32)
+    init_qwen4_model_deterministic(ref_m, seed=20261205)
+    sd_raw = ref_m.state_dict()
+    tensors_with_bytes = []
+    for kname, v in sorted(sd_raw.items()):
+        grp = classify_qwen4_tensor(kname)
+        cid = CODEC_INT64_RAW if v.dtype == torch.int64 else CODEC_FP32_RAW
+        res = RESIDENCY_CPU_PINNED if grp in ("embed_tokens", "ple_ngram_table") else RESIDENCY_GPU
+        rb, _, sq, rt = pack_tensor_torch(v, cid, return_dq=False)
+        tensors_with_bytes.append((
+            {"name": kname, "group": grp, "codec_id": cid, "residency": res, "shape": list(v.shape), "sqnr_db": sq, "quant_rt_err": rt},
+            rb,
+        ))
+
+    with tempfile.TemporaryDirectory() as td:
+        arc = Path(td) / "kv_parity.slqw"
+        write_slqw4_archive(
+            arc, sku="B2", flags=0, arch=arch.to_int_dict(),
+            routed_vram_experts=6, routed_cpu_experts=2,
+            tensors_with_bytes=tensors_with_bytes,
+        )
+        # 2a. Dense prefill+decode parity (qsa_token_budget=2048): NVFP4 KV vs exact FP32/BF16 ref
+        eng_bf16_d = SiliQwen4PackedEngine(arc, device="cpu", compute_dtype=torch.float32, kv_cache_mode="bf16", qsa_token_budget=2048)
+        eng_q5_d = SiliQwen4PackedEngine(arc, device="cpu", compute_dtype=torch.float32, kv_cache_mode="packed_q5", qsa_token_budget=2048)
+        try:
+            prompt_d = torch.tensor([[5, 19, 2, 42, 77, 13, 88, 7]], dtype=torch.int64)
+            ld_b = eng_bf16_d.forward_logits(prompt_d, use_cache=True)
+            ld_q = eng_q5_d.forward_logits(prompt_d, use_cache=True)
+            dense_prefill_cos = float(F.cosine_similarity(ld_b.reshape(-1), ld_q.reshape(-1), dim=0).item())
+            dense_prefill_diff = float((ld_b - ld_q).abs().max().item())
+            dense_dec_cos = []
+            dense_dec_diff = []
+            for nt in (11, 29, 43, 61):
+                tok = torch.tensor([[nt]], dtype=torch.int64)
+                lb = eng_bf16_d.forward_logits(tok, use_cache=True)
+                lq = eng_q5_d.forward_logits(tok, use_cache=True)
+                dense_dec_cos.append(float(F.cosine_similarity(lb.reshape(-1), lq.reshape(-1), dim=0).item()))
+                dense_dec_diff.append(float((lb - lq).abs().max().item()))
+        finally:
+            eng_bf16_d.close()
+            eng_q5_d.close()
+
+        # 2b. Sparse QSA prefill+decode parity (qsa_token_budget=16 with 20-tok prefill + 4 decode steps):
+        # directly exercises Block-4 D4_SHIFT256+H64 indexer unpack + top-k block selection + sparse packed KV gather!
+        eng_bf16 = SiliQwen4PackedEngine(arc, device="cpu", compute_dtype=torch.float32, kv_cache_mode="bf16", qsa_token_budget=16)
+        eng_q5 = SiliQwen4PackedEngine(arc, device="cpu", compute_dtype=torch.float32, kv_cache_mode="packed_q5", qsa_token_budget=16)
+        neg_controls = {"embed_oob_rejected": False, "ue8m0_ff_rejected": False, "lora_bad_shape_rejected": False, "lora_nan_rejected": False}
+        try:
+            prompt = torch.tensor([[5, 19, 2, 42, 77, 13, 88, 7, 15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, 103]], dtype=torch.int64)
+            l_bf16 = eng_bf16.forward_logits(prompt, use_cache=True)
+            l_q5 = eng_q5.forward_logits(prompt, use_cache=True)
+            prefill_cos = float(F.cosine_similarity(l_bf16.reshape(-1), l_q5.reshape(-1), dim=0).item())
+            prefill_max_diff = float((l_bf16 - l_q5).abs().max().item())
+
+            dec_cos_list = []
+            dec_diff_list = []
+            for nt in (11, 29, 43, 61):
+                tok = torch.tensor([[nt]], dtype=torch.int64)
+                lb = eng_bf16.forward_logits(tok, use_cache=True)
+                lq = eng_q5.forward_logits(tok, use_cache=True)
+                dec_cos_list.append(float(F.cosine_similarity(lb.reshape(-1), lq.reshape(-1), dim=0).item()))
+                dec_diff_list.append(float((lb - lq).abs().max().item()))
+
+            kv_bf16_info = eng_bf16.kv_cache_bytes()
+            kv_q5_info = eng_q5.kv_cache_bytes()
+
+            # Negative control 1 (P2-6): OOB token ID must fail closed
+            try:
+                eng_q5._lookup_embed_mmap(torch.tensor([[999]], dtype=torch.int64))
+            except SiliQwen4Error as exc:
+                neg_controls["embed_oob_rejected"] = exc.code == "EMBED_TOKEN_OOB"
+
+            # Negative control 2 (P2-8): UE8M0 0xFF scale byte must fail closed
+            try:
+                bad_mxfp8 = torch.zeros((33,), dtype=torch.uint8)
+                bad_mxfp8[0] = 255
+                eng_q5.deq.dequant_u8(bad_mxfp8, CODEC_MXFP8_G32, (32,))
+            except SiliQwen4Error as exc:
+                neg_controls["ue8m0_ff_rejected"] = exc.code == "MXFP8_UE8M0_NAN_SCALE"
+
+            # Negative control 3 (P2-7): malformed & non-finite LoRA sidecars must fail closed
+            from safetensors.torch import save_file
+
+            bad_lora_shape = Path(td) / "bad_shape.safetensors"
+            save_file(
+                {
+                    "lm_head.weight.lora_A": torch.zeros((4, 17), dtype=torch.float32),
+                    "lm_head.weight.lora_B": torch.zeros((128, 4), dtype=torch.float32),
+                },
+                str(bad_lora_shape),
+            )
+            try:
+                eng_q5._load_lora_sidecar(bad_lora_shape)
+            except SiliQwen4Error as exc:
+                neg_controls["lora_bad_shape_rejected"] = exc.code == "LORA_BAD_SHAPE"
+
+            bad_lora_nan = Path(td) / "bad_nan.safetensors"
+            a_nan = torch.zeros((4, 64), dtype=torch.float32)
+            a_nan[0, 0] = float("nan")
+            save_file(
+                {
+                    "lm_head.weight.lora_A": a_nan,
+                    "lm_head.weight.lora_B": torch.zeros((128, 4), dtype=torch.float32),
+                },
+                str(bad_lora_nan),
+            )
+            try:
+                eng_q5._load_lora_sidecar(bad_lora_nan)
+            except SiliQwen4Error as exc:
+                neg_controls["lora_nan_rejected"] = exc.code == "LORA_NONFINITE"
+        finally:
+            eng_bf16.close()
+            eng_q5.close()
+
+    all_budgets_fit = all(v["fits_7p8gib_alloc"] and v["fits_8gib_vram"] for v in ctx_budgets.values())
+    all_negs_pass = all(neg_controls.values())
+    min_dense_dec_cos = min(dense_dec_cos)
+    max_dense_dec_diff = max(dense_dec_diff)
+    min_dec_cos = min(dec_cos_list)
+    max_dec_diff = max(dec_diff_list)
+    # Note: eng_bf16 ran in FP32 (4 B/elem) so ratio vs packed_q5 is ~10x in FP32 (~3.94x in BF16)
+    kv_compression_ok = kv_q5_info["total_kv_bytes"] < kv_bf16_info["total_kv_bytes"] // 4
+    passed = (
+        all_budgets_fit
+        and all_negs_pass
+        and kv_compression_ok
+        and (k_cos > 0.990)
+        and (v_cos > 0.990)
+        and (ik_cos > 0.94)
+        and (dense_prefill_cos > 0.995)
+        and (min_dense_dec_cos > 0.995)
+        and (prefill_cos > 0.995)
+        and (min_dec_cos > 0.980)
+    )
+    return {
+        "packed_q5_bytes_per_tok_35b": bpt_packed_q5_10l,
+        "bf16_bytes_per_tok_35b": bf16_bpt_10l,
+        "rolling_tail_bytes_35b": tail_bytes_10l,
+        "k_nvfp4_cos": round(k_cos, 6),
+        "v_nvfp4_cos": round(v_cos, 6),
+        "k_nvfp4_sqnr_db": round(k_sqnr_db, 3),
+        "idx_q5_d4_cos": round(ik_cos, 6),
+        "idx_q5_d4_sqnr_db": round(ik_sqnr_db, 3),
+        "ctx_budgets_35b": ctx_budgets,
+        "mock_dense_prefill_cos": round(dense_prefill_cos, 6),
+        "mock_dense_prefill_max_diff": round(dense_prefill_diff, 6),
+        "mock_dense_min_decode_cos": round(min_dense_dec_cos, 6),
+        "mock_dense_max_decode_diff": round(max_dense_dec_diff, 6),
+        "mock_sparse_prefill_cos": round(prefill_cos, 6),
+        "mock_sparse_prefill_max_diff": round(prefill_max_diff, 6),
+        "mock_sparse_min_decode_cos": round(min_dec_cos, 6),
+        "mock_sparse_max_decode_diff": round(max_dec_diff, 6),
+        "mock_kv_bytes_bf16_fp32ref": kv_bf16_info["total_kv_bytes"],
+        "mock_kv_bytes_packed_q5": kv_q5_info["total_kv_bytes"],
+        "negative_controls": neg_controls,
+        "passed": passed,
+    }
+
+
 def _cli_main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="SiliQwen-4 True 8 GiB Packed Engine")
     ap.add_argument("--parity-selftest", action="store_true", help="Verify exact float parity vs transformers Qwen4ExpForCausalLM")
+    ap.add_argument("--kv-selftest", action="store_true", help="Verify packed_q5 KV 32K/64K/128K 8 GiB budgets, BF16 parity, & negative controls")
     ap.add_argument("--archive", type=Path, help="Path to .slqw v4 archive")
     ap.add_argument("--verdict", type=Path, default=None)
     ap.add_argument("--lora", type=Path, default=None)
     ap.add_argument("--device", type=str, default="cuda:0")
     ap.add_argument("--vram-experts", type=int, default=None)
+    ap.add_argument("--kv-cache-mode", type=str, choices=("packed_q5", "bf16"), default="packed_q5")
     ap.add_argument("--prompt-ids", type=str, default="1,2,3")
     ap.add_argument("--max-new-tokens", type=int, default=32)
     args = ap.parse_args(argv)
@@ -1289,10 +1858,16 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(canonical_json_bytes(res).decode("utf-8") + "\n")
         return 0 if res["passed"] else 1
 
+    if args.kv_selftest:
+        res = run_packed_q5_kv_budget_and_parity_selftest()
+        sys.stdout.write(canonical_json_bytes(res).decode("utf-8") + "\n")
+        return 0 if res["passed"] else 1
+
     if args.archive is not None:
         eng = SiliQwen4PackedEngine(
             args.archive, verdict_path=args.verdict, lora_path=args.lora,
             device=args.device, vram_experts_override=args.vram_experts,
+            kv_cache_mode=args.kv_cache_mode,
         )
         try:
             pids = [int(x.strip()) for x in args.prompt_ids.split(",") if x.strip()]

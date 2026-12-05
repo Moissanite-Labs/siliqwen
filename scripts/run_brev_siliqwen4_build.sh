@@ -11,8 +11,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 SKU="B2"
-INSTANCE_NAME="siliqwen4-build"
-INSTANCE_TYPE="g7e.4xlarge"
+INSTANCE_NAME="siliqwen4-b2pro"
+INSTANCE_TYPE="massedcompute_RTXPro6000"
 DISK_GB="300"
 TIMEOUT_SECONDS="5700"
 PLE_LAYOUT="centroid_tokenpage"
@@ -22,7 +22,7 @@ PLE_MXFP8_PROJ="1"
 RUN_PLE_DIAGNOSTIC="1"
 ENABLE_SILILOOP="0"
 QSA_INDEXER_MODE="q5_d4_h64"
-RELEASE_DIR="${HOME}/hf-releases/SiliQwen-4-8GB"
+RELEASE_DIR="${HOME}/hf-releases/SiliQwen-4-35B-A3B-8GB-B2-Pro"
 PYTHON_BIN="${HOME}/.venvs/aletheia-gpu/bin/python3"
 DRY_RUN="1"
 CONFIRM_SPEND="0"
@@ -33,8 +33,8 @@ Usage: run_brev_siliqwen4_build.sh [OPTIONS]
 
 Options:
   --sku <B2|B1|B2-Max|ALL>       Target 8 GiB SKU (default: B2 primary flagship, K=1 LoRA)
-  --instance <name>              Brev instance name (default: siliqwen4-build)
-  --type <sku>                   Brev GPU instance type (default: g7e.4xlarge)
+  --instance <name>              Brev instance name (default: siliqwen4-b2pro)
+  --type <sku>                   Brev GPU instance type (default: massedcompute_RTXPro6000)
   --ple-layout <layout>          PLE layout: centroid_tokenpage | token_major_zipf | sharded
   --ple-codec <codec>            PLE codec: d4_shift256_h64 | d4_4d4_h64 | d4_4d4star_h64 | e8_ple_offline
   --ple-mode <0|1|2>             SLQW4PLE default mode before Step-1 auto-gate override (default: 2)
@@ -42,7 +42,7 @@ Options:
   --skip-ple-diagnostic          Skip Step-1 real layers.1.ple diagnostic (not recommended)
   --enable-sililoop              Opt-in SiliLoop hook (reserved for future BF16/4.125 bpw only; off for 2.0 bpw B2 Pro)
   --qsa-indexer-mode <mode>      QSA indexer mode: q5_d4_h64 (default, 128K in 8 GiB) | q5_e8_h64 | d4_h64 | e8_h64 | fp8
-  --release-dir <path>           Local staging directory (default: $HOME/hf-releases/SiliQwen-4-8GB)
+  --release-dir <path>           Local staging directory (default: $HOME/hf-releases/SiliQwen-4-35B-A3B-8GB-B2-Pro)
   --dry-run                      Run $0 local pre-flight selftests and print plan only (default)
   --execute-cloud                Execute live Brev cloud build (requires --confirm-spend-under-10usd)
   --confirm-spend-under-10usd    Explicit spend confirmation for live Brev spin-up
@@ -143,12 +143,16 @@ echo "=== [Stage 0] Mandatory \$0 Local Pre-Flight Self-Tests (WEIGHTS=0, CPU-on
 
   "${PYTHON_BIN}" -I -B "${REPO_ROOT}/siliqwen/eval_siliqwen4_gates.py" --mock-eval >/dev/null
   echo "PASS: eval_siliqwen4_gates --mock-eval"
+
+  "${PYTHON_BIN}" -I -B "${REPO_ROOT}/siliqwen/siliqwen4_packed_engine.py" --kv-selftest >/dev/null
+  echo "PASS: siliqwen4_packed_engine --kv-selftest"
 )
 
 if [[ "${DRY_RUN}" == "1" ]]; then
   echo "=== [DRY-RUN COMPLETE] Zero cloud resources provisioned (\$0.00 spend) ==="
   echo "Primary SKU:     ${SKU} (default K=1 LoRA; SiliLoop opt-in=${ENABLE_SILILOOP})"
   echo "Brev Instance:   ${INSTANCE_NAME} (${INSTANCE_TYPE}, 95 GiB sm_120, 128 GiB RAM, disk ${DISK_GB} GB)"
+  echo "Live Build Entry: scripts/brev_build_and_eval_b2pro.py (or siliqwen.siliqwen4_quant_packer)"
   echo "Step-1 Diag:     enabled=${RUN_PLE_DIAGNOSTIC} (scripts/diagnose_real_qwen4_ple.py ~60s on real layers.1.ple)"
   echo "SLQW4PLE Hook:   layout=${PLE_LAYOUT} codec=${PLE_CODEC} mode=${PLE_MODE} mxfp8_proj=${PLE_MXFP8_PROJ}"
   echo "Q5 QSA Indexer:  mode=${QSA_INDEXER_MODE}"
